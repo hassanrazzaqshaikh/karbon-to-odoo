@@ -66,10 +66,11 @@ export async function findExisting(odoo, invoices) {
   if (!refs.length) return new Map();
   const context = { allowed_company_ids: (await odoo.companies()).list.map((c) => c.id) };
   // ilike finds each ref inside a combined ref field; the exact split below drops partial matches (KIN-1 in KIN-10).
-  const anyRef = [...Array(refs.length - 1).fill('|'), ...refs.map((ref) => ['ref', 'ilike', ref])];
+  // For many invoices (a search over all of them) one query for every KarboSync invoice is cheaper than a long OR.
+  const refDomain = refs.length > 50 ? [['ref', 'ilike', 'KARBON-']] : [...Array(refs.length - 1).fill('|'), ...refs.map((ref) => ['ref', 'ilike', ref])];
   const moves = await odoo.searchRead(
     'account.move',
-    [...anyRef, ['move_type', '=', 'out_invoice'], ['state', '!=', 'cancel']],
+    [...refDomain, ['move_type', '=', 'out_invoice'], ['state', '!=', 'cancel']],
     ['id', 'ref', 'name', 'state', 'company_id', 'partner_id', 'amount_total', 'currency_id'],
     { context },
   );

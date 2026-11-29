@@ -251,6 +251,76 @@ export async function handleInvoices(req, res) {
   });
 }
 
+// GET /api/invoice?key=KEY -> one Karbon invoice in full (lines, work items with time entries, services, expenses,
+// payments) plus the Odoo invoice it was sent to, for the details window.
+export async function handleInvoiceDetail(req, res) {
+  if (!authorized(req, res)) return;
+  await respond(res, 'invoice', async () => {
+    const key = (new URL(req.url, 'http://x').searchParams.get('key') || '').trim();
+    if (!/^[A-Za-z0-9_-]{4,64}$/.test(key)) throw badRequest('A valid invoice key is required');
+    const { karbon, odoo } = clients();
+    const inv = await karbon.getInvoiceDetails(key);
+    let odooDetails = null;
+    let odooError = null;
+    try {
+      odooDetails = odooInfo((await findExisting(odoo, [inv])).get(invoiceRef(inv)));
+    } catch (err) {
+      odooError = err.message;
+    }
+    const data = inv.Data ?? [];
+    const money = (v) => (v == null ? null : Number(v));
+    return {
+      key: inv.InvoiceKey,
+      number: inv.InvoiceNumber,
+      status: inv.InvoiceStatus,
+      date: inv.InvoiceDate?.slice(0, 10) ?? null,
+      dueDate: inv.PaymentDueDate?.slice(0, 10) ?? null,
+      createdAt: inv.CreatedAt ?? null,
+      updatedAt: inv.UpdatedAt ?? null,
+      currency: inv.CurrencyCode ?? '',
+      subTotal: money(inv.InvoiceSubTotal),
+      taxTotal: money(inv.InvoiceTaxTotal),
+      total: money(inv.InvoiceTotal),
+      amountDue: money(inv.TotalAmountDue),
+      customNote: inv.DisplayCustomNote ? inv.CustomNote || null : null,
+      paymentInstructions: inv.DisplayPaymentInstructions ? inv.PaymentInstructions || null : null,
+      client: inv.Client
+        ? {
+            name: inv.Client.Name ?? '',
+            type: inv.Client.ClientType ?? null,
+            email: inv.Client.EmailAddress ?? null,
+            address: [inv.Client.AddressLine, inv.Client.City, inv.Client.StateProvinceCounty, inv.Client.ZipCode, inv.Client.Country].filter(Boolean).join(', ') || null,
+          }
+        : null,
+      taxes: (inv.TaxLineItems ?? []).map((t) => ({ name: t.TaxName, amount: money(t.TaxValue) })),
+      lines: (inv.LineItems ?? []).map((l) => ({
+        description: l.Description ?? '',
+        quantity: money(l.Quantity),
+        unitPrice: money(l.UnitPrice),
+        amount: money(l.Amount),
+        taxRate: money(l.TaxRate),
+        taxName: l.TaxRateName ?? null,
+        entityKey: l.BillableItemEntityKey ?? null,
+      })),
+      work: data.filter((d) => d.Work).map((d) => ({
+        entityKey: d.EntityKey,
+        workType: d.Work.WorkType ?? null,
+        feeType: d.Work.FeeType ?? null,
+        invoiceType: d.Work.InvoiceType ?? null,
+        billed: money(d.Work.Billed ?? d.Billed),
+        taxName: d.Work.TaxRateName ?? null,
+        taxAmount: money(d.Work.TaxAmount),
+        timeEntries: (d.Work.TimeEntries ?? []).map((t) => ({ taskType: t.TaskTypeName ?? null, role: t.RoleName ?? null, billed: money(t.Billed) })),
+      })),
+      services: data.filter((d) => d.Service).map((d) => ({ workType: d.Service.WorkType ?? null, billed: money(d.Service.Billed ?? d.Billed), taxName: d.Service.TaxRateName ?? null })),
+      expenses: data.filter((d) => d.Expenses).flatMap((d) => (d.Expenses.Expenses ?? []).map((e) => ({ description: e.Description ?? '', billed: money(e.Billed), taxName: e.TaxRateName ?? null }))),
+      payments: (inv.Payments ?? []).map((p) => ({ reference: p.PaymentReference ?? null, type: p.PaymentType ?? null, date: p.PaymentDate?.slice(0, 10) ?? null, amount: money(p.Amount) })),
+      odoo: odooDetails,
+      odooError,
+    };
+  });
+}
+
 const positiveInt = (value) => (Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : null);
 
 // Checks the signed-in user may use companyId and returns it as a number.
@@ -469,6 +539,34 @@ ${BRAND_HEAD}
   tr.diff td:first-child { box-shadow: inset 4px 0 0 var(--warn); }
   tbody tr.diff:hover td { background: var(--diff); }
   td.odoo-client { white-space: normal; min-width: 150px; }
+  th.actions, td.actions { width: 1%; text-align: center; padding-left: 4px; padding-right: 10px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .eye { display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border-radius: 6px; color: var(--wood); background: transparent; border: 1px solid transparent; }
+  .eye:hover, .eye:focus-visible { border-color: var(--line); background: var(--surface); color: var(--accent); }
+  dialog.detail { width: min(1040px, calc(100vw - 32px)); }
+  .detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+  .icon-btn { width: 32px; height: 32px; padding: 0; font-size: 20px; line-height: 1; border-radius: 8px; }
+  .detail-loading { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 48px 0; color: var(--muted); }
+  .detail h3 { font-family: var(--font-brand); font-weight: 800; font-size: 1.15rem; color: var(--accent); margin: 22px 0 8px; }
+  .detail h3:first-child { margin-top: 0; }
+  .kv { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 18px; }
+  .kv div { min-width: 0; }
+  .kv dt { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .kv dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+  .kv .wide { grid-column: span 2; }
+  .odoo-box { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--panel); }
+  .odoo-box.diff { background: var(--diff); box-shadow: inset 4px 0 0 var(--warn); }
+  table.mini { width: 100%; border-collapse: collapse; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  table.mini th { position: static; }
+  table.mini td, table.mini th { padding: 7px 10px; white-space: normal; }
+  table.mini tfoot td { font-weight: 500; background: var(--panel); }
+  .work-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+  .work-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .work-title strong { font-size: 1.02rem; }
+  .chip { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--fg); }
+  .chip b { font-weight: 500; color: var(--muted); }
+  .detail .muted { color: var(--muted); font-size: 12px; }
+  @media (max-width: 760px) { .kv { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   td.client { min-width: 170px; }
   th, td { padding-left: 8px; padding-right: 8px; }
   .cell-sub { display: block; font-size: 12px; color: var(--muted); }
@@ -539,13 +637,22 @@ ${BRAND_HEAD}
         <th data-sort="odooAmount" class="num"><button class="sort" type="button">Odoo amount</button></th>
         <th data-sort="odooInvoice"><button class="sort" type="button">Odoo invoice</button></th>
         <th data-sort="odooClient"><button class="sort" type="button">Odoo client</button></th>
+        <th class="actions"><span class="sr-only">Details</span></th>
       </tr></thead>
-      <tbody id="rows"><tr class="loading-row"><td colspan="9"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr></tbody>
+      <tbody id="rows"><tr class="loading-row"><td colspan="10"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr></tbody>
     </table>
   </div>
   <div class="more"><button id="more" hidden>Load more</button></div>
   <footer><span>Approved Karbon invoices, newest first</span><span>${APP_NAME} __VERSION__ · Teakwood Global Services</span></footer>
 </main>
+<dialog id="detailDialog" class="detail" aria-labelledby="detailTitle">
+  <div class="dlg-head detail-head">
+    <div><h2 id="detailTitle">Invoice</h2><p id="detailSub"></p></div>
+    <button type="button" id="detailClose" class="icon-btn" aria-label="Close">×</button>
+  </div>
+  <div class="dlg-body" id="detailBody"></div>
+  <div class="dlg-foot"><button type="button" id="detailClose2">Close</button></div>
+</dialog>
 <dialog id="sendDialog" aria-labelledby="dlgTitle">
   <form id="sendForm" method="dialog">
     <div class="dlg-head">
@@ -684,6 +791,94 @@ function filtered() {
   });
 }
 
+const EYE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+let detailRequest = 0;
+
+async function openDetail(key) {
+  const inv = state.invoices.find((i) => i.key === key);
+  const request = ++detailRequest;
+  $('detailTitle').textContent = 'Invoice ' + (inv ? inv.number : '');
+  $('detailSub').textContent = inv ? inv.client : '';
+  $('detailBody').innerHTML = '<div class="detail-loading"><span class="spinner big"></span>Loading invoice details from Karbon…</div>';
+  if (!$('detailDialog').open) $('detailDialog').showModal();
+  try {
+    const d = await api('api/invoice?key=' + encodeURIComponent(key));
+    if (request !== detailRequest) return;
+    $('detailTitle').textContent = 'Invoice ' + d.number;
+    $('detailSub').textContent = [d.client?.name, d.status].filter(Boolean).join(' · ');
+    $('detailBody').innerHTML = detailHtml(d);
+  } catch (err) {
+    if (request === detailRequest) $('detailBody').innerHTML = '<p class="bad">Could not load the invoice: ' + esc(err.message) + '</p>';
+  }
+}
+
+function detailHtml(d) {
+  const m = (v) => (v == null ? '—' : esc(money(v, d.currency)));
+  const num = (v) => (v == null ? '—' : esc(new Intl.NumberFormat(undefined, { maximumFractionDigits: 5 }).format(v)));
+  const kv = (label, value, wide) => '<div' + (wide ? ' class="wide"' : '') + '><dt>' + esc(label) + '</dt><dd>' + value + '</dd></div>';
+  const chip = (label, value) => (value ? '<span class="chip"><b>' + esc(label) + '</b> ' + esc(value) + '</span>' : '');
+  const c = d.client || {};
+  let html = '<h3>Invoice</h3><dl class="kv">' +
+    kv('Client', '<strong>' + esc(c.name || '') + '</strong>' + (c.type ? ' <span class="muted">(' + esc(c.type) + ')</span>' : ''), true) +
+    kv('Invoice date', esc(d.date || '—')) + kv('Due date', esc(d.dueDate || '—')) +
+    kv('Address', esc(c.address || '—'), true) + kv('Email', esc(c.email || '—'), true) +
+    kv('Status', esc(d.status || '—')) + kv('Currency', esc(d.currency || '—')) +
+    kv('Created', esc((d.createdAt || '').slice(0, 10) || '—')) + kv('Last changed', esc((d.updatedAt || '').slice(0, 10) || '—')) +
+    kv('Subtotal', m(d.subTotal)) + kv('Tax', m(d.taxTotal)) + kv('Total', '<strong>' + m(d.total) + '</strong>') + kv('Amount due', m(d.amountDue)) +
+    '</dl>';
+
+  // Odoo side, highlighted like the list when the amounts differ.
+  html += '<h3>Odoo</h3>';
+  if (d.odoo) {
+    const o = d.odoo;
+    const differs = o.amount != null && ((o.currency && o.currency !== d.currency) || Math.abs(o.amount - d.total) >= 0.005);
+    html += '<div class="odoo-box' + (differs ? ' diff' : '') + '"><dl class="kv">' +
+      kv('Odoo invoice', odooLink(o.id, o.name || 'Draft #' + o.id)) + kv('Status', esc(({ draft: 'Draft', posted: 'Posted' })[o.state] || o.state || '—')) +
+      kv('Odoo amount', '<strong>' + esc(money(o.amount, o.currency || d.currency)) + '</strong>') + kv('Company', esc(o.company || '—')) +
+      kv('Odoo client', esc(o.partner || '—'), true) + '</dl></div>';
+  } else {
+    html += '<p class="muted">' + (d.odooError ? 'Odoo could not be checked: ' + esc(d.odooError) : 'Not in Odoo yet.') + '</p>';
+  }
+
+  // Line items. Karbon doesn't link lines to work items, but with a single work item every line belongs to it.
+  const one = d.work.length === 1 ? d.work[0] : null;
+  html += '<h3>Line items</h3><table class="mini"><thead><tr><th>Description</th>' + (one ? '<th>Work type</th><th>Fee type</th>' : '') +
+    '<th class="num">Qty</th><th class="num">Unit price</th><th class="num">Amount</th></tr></thead><tbody>' +
+    (d.lines.map((l) => '<tr><td>' + esc(l.description) + '</td>' + (one ? '<td>' + esc(one.workType || '—') + '</td><td>' + esc(one.feeType || '—') + '</td>' : '') +
+      '<td class="num">' + num(l.quantity) + '</td><td class="num">' + m(l.unitPrice) + '</td><td class="num">' + m(l.amount) + '</td></tr>').join('') ||
+      '<tr><td colspan="6" class="muted">No line items.</td></tr>') +
+    '</tbody><tfoot><tr><td colspan="' + (one ? 5 : 3) + '">Total' + (d.taxTotal ? ' (incl. tax ' + m(d.taxTotal) + ')' : '') + '</td><td class="num">' + m(d.total) + '</td></tr></tfoot></table>';
+
+  if (d.work.length) {
+    html += '<h3>Work items</h3>' + d.work.map((w) =>
+      '<div class="work-card"><div class="work-title"><strong>' + esc(w.workType || 'Work item') + '</strong>' +
+      chip('Fee type', w.feeType) + chip('Invoice type', w.invoiceType) + chip('Billed', w.billed == null ? '' : money(w.billed, d.currency)) +
+      (w.taxName ? chip('Tax', w.taxName + (w.taxAmount ? ' ' + money(w.taxAmount, d.currency) : '')) : '') + '</div>' +
+      (w.timeEntries.length
+        ? '<table class="mini"><thead><tr><th>Task type</th><th>Role</th><th class="num">Billed</th></tr></thead><tbody>' +
+          w.timeEntries.map((t) => '<tr><td>' + esc(t.taskType || '—') + '</td><td>' + esc(t.role || '—') + '</td><td class="num">' + m(t.billed) + '</td></tr>').join('') + '</tbody></table>'
+        : '<p class="muted">No time entries.</p>') +
+      '</div>').join('');
+  }
+  if (d.services.length) {
+    html += '<h3>Services</h3><table class="mini"><thead><tr><th>Work type</th><th>Tax</th><th class="num">Billed</th></tr></thead><tbody>' +
+      d.services.map((sv) => '<tr><td>' + esc(sv.workType || '—') + '</td><td>' + esc(sv.taxName || '—') + '</td><td class="num">' + m(sv.billed) + '</td></tr>').join('') + '</tbody></table>';
+  }
+  if (d.expenses.length) {
+    html += '<h3>Expenses</h3><table class="mini"><thead><tr><th>Description</th><th>Tax</th><th class="num">Billed</th></tr></thead><tbody>' +
+      d.expenses.map((e) => '<tr><td>' + esc(e.description) + '</td><td>' + esc(e.taxName || '—') + '</td><td class="num">' + m(e.billed) + '</td></tr>').join('') + '</tbody></table>';
+  }
+  if (d.payments.length) {
+    html += '<h3>Payments</h3><table class="mini"><thead><tr><th>Reference</th><th>Type</th><th>Date</th><th class="num">Amount</th></tr></thead><tbody>' +
+      d.payments.map((p) => '<tr><td>' + esc(p.reference || '—') + '</td><td>' + esc(p.type || '—') + '</td><td>' + esc(p.date || '—') + '</td><td class="num">' + m(p.amount) + '</td></tr>').join('') + '</tbody></table>';
+  }
+  if (d.customNote || d.paymentInstructions) {
+    html += '<h3>Notes</h3>' + (d.customNote ? '<p>' + esc(d.customNote) + '</p>' : '') +
+      (d.paymentInstructions ? '<p class="muted">Payment instructions: ' + esc(d.paymentInstructions) + '</p>' : '');
+  }
+  return html;
+}
+
 function odooCell(inv) {
   const r = state.results.get(inv.key);
   if (r?.status === 'sending') return '<span class="warn">Sending…</span>';
@@ -715,17 +910,19 @@ function render() {
   const rows = visible();
   $('table').classList.toggle('reloading', state.loading === 'reload' && state.invoices.length > 0);
   if (state.loading === 'reload' && !state.invoices.length) {
-    $('rows').innerHTML = '<tr class="loading-row"><td colspan="9"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr>';
+    $('rows').innerHTML = '<tr class="loading-row"><td colspan="10"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr>';
   } else $('rows').innerHTML = rows.map((inv) => {
     const done = inOdoo(inv);
     const diff = amountDiffers(inv);
     return '<tr class="' + [done && !diff ? 'done' : '', diff ? 'diff' : ''].join(' ').trim() + '"' + (diff ? ' title="The Odoo amount is different from Karbon"' : '') + '>' +
       '<td><input type="checkbox" data-key="' + esc(inv.key) + '"' + (state.selected.has(inv.key) ? ' checked' : '') + (done || state.busy ? ' disabled' : '') + ' aria-label="Select ' + esc(inv.number) + '"></td>' +
-      '<td>' + esc(inv.number) + '</td><td>' + esc(inv.date) + '</td><td>' + esc(inv.dueDate) + '</td>' +
+      '<td>' + esc(inv.number) + '</td>' +
+      '<td>' + esc(inv.date) + '</td><td>' + esc(inv.dueDate) + '</td>' +
       '<td class="client">' + esc(inv.client) + '</td><td class="num">' + esc(money(inv.total, inv.currency)) + '</td>' +
       '<td class="num">' + odooAmountCell(inv) + '</td>' +
-      '<td>' + odooCell(inv) + '</td><td class="odoo-client">' + odooClientCell(inv) + '</td></tr>';
-  }).join('') || '<tr><td colspan="9" style="color:var(--muted)">No invoices to show.</td></tr>';
+      '<td>' + odooCell(inv) + '</td><td class="odoo-client">' + odooClientCell(inv) + '</td>' +
+      '<td class="actions"><button class="eye" type="button" data-view="' + esc(inv.key) + '" title="View invoice details" aria-label="View details of ' + esc(inv.number) + '">' + EYE_ICON + '</button></td></tr>';
+  }).join('') || '<tr><td colspan="10" style="color:var(--muted)">No invoices to show.</td></tr>';
 
   const selectable = rows.filter((inv) => !inOdoo(inv));
   $('all').checked = selectable.length > 0 && selectable.every((inv) => state.selected.has(inv.key));
@@ -1084,6 +1281,14 @@ function exportExcel() {
     (state.hasMore ? ', from the ' + state.invoices.length + ' loaded. Use Load all first to export from every approved invoice.' : '.'));
 }
 
+$('rows').addEventListener('click', (e) => {
+  const view = e.target.closest('[data-view]');
+  if (view) openDetail(view.dataset.view);
+});
+const closeDetail = () => { detailRequest++; $('detailDialog').close(); };
+$('detailClose').addEventListener('click', closeDetail);
+$('detailClose2').addEventListener('click', closeDetail);
+$('detailDialog').addEventListener('click', (e) => { if (e.target === $('detailDialog')) closeDetail(); });
 $('rows').addEventListener('change', (e) => {
   const key = e.target.dataset.key;
   if (!key) return;

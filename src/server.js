@@ -1,7 +1,7 @@
 // Local server (npm start): invoice picker UI at /, its JSON API under /api, /status and /health.
 // On Vercel the same handlers run from api/ instead.
 import http from 'node:http';
-import { handleApp, handleCompanies, handleInvoices, handleLogin, handleLoginPage, handleLogout, handlePartners, handlePush } from './app.js';
+import { handleApp, handleCompanies, handleInvoiceDetail, handleInvoices, handleLogin, handleLoginPage, handleLogout, handlePartners, handlePush } from './app.js';
 import { handleHealth, handleStatus, send, versionLabel } from './http.js';
 
 const port = Number(process.env.PORT) || 3000;
@@ -26,6 +26,9 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === 'GET' && url.pathname === '/api/invoices') {
     return handleInvoices(req, res);
+  }
+  if (req.method === 'GET' && url.pathname === '/api/invoice') {
+    return handleInvoiceDetail(req, res);
   }
   if (url.pathname === '/api/partners') {
     return handlePartners(req, res);

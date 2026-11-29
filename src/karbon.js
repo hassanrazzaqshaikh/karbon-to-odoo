@@ -66,6 +66,29 @@ export class KarbonClient {
     return { invoices: page.value ?? [], total: page['@odata.count'] ?? null };
   }
 
+  // Every approved invoice, newest first. Karbon's $filter can't do dates, clients or amounts, so searching means
+  // fetching them all: the first page gives the total, the rest are fetched a few pages at a time.
+  async listAllApprovedInvoices({ pageSize = 100, parallel = 4 } = {}) {
+    const first = await this.listApprovedInvoices({ skip: 0, top: pageSize });
+    const total = first.total ?? first.invoices.length;
+    const skips = [];
+    for (let skip = pageSize; skip < total; skip += pageSize) skips.push(skip);
+    const pages = [];
+    for (let i = 0; i < skips.length; i += parallel) {
+      const batch = skips.slice(i, i + parallel).map((skip) => this.listApprovedInvoices({ skip, top: pageSize }));
+      pages.push(...(await Promise.all(batch)));
+    }
+    // An invoice approved between two page fetches can shift a page; drop the duplicate that causes.
+    const seen = new Set();
+    return [first, ...pages].flatMap((page) => page.invoices).filter((invoice) => !seen.has(invoice.InvoiceKey) && seen.add(invoice.InvoiceKey));
+  }
+
+  // Everything Karbon has on one invoice: lines, payments, and the work items, services and expenses behind it
+  // (Data carries WorkType, FeeType, InvoiceType and the time entries' TaskTypeName).
+  getInvoiceDetails(invoiceKey) {
+    return this.get(`/Invoices/${encodeURIComponent(invoiceKey)}?$expand=LineItems,Payments,Data`);
+  }
+
   async getInvoice(invoiceKey) {
     return this.get(`/Invoices/${encodeURIComponent(invoiceKey)}?$expand=LineItems`);
   }}
