@@ -96,6 +96,11 @@ export class KarbonClient {
     return [first, ...pages].flatMap((page) => page.invoices).filter((invoice) => !seen.has(invoice.InvoiceKey) && seen.add(invoice.InvoiceKey));
   }
 
+  // One contact's or organization's custom field values (Company, …). Karbon has no bulk version of this.
+  getCustomFieldValues(entityKey) {
+    return this.get(`/CustomFieldValues/${encodeURIComponent(entityKey)}`);
+  }
+
   // Names of all work types set up in Karbon (Settings > Work types), cached for a few minutes.
   async listWorkTypes() {
     if (!this.workTypesCache || Date.now() - this.workTypesCache.at > 5 * 60 * 1000) {

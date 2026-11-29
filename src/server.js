@@ -3,6 +3,7 @@
 import http from 'node:http';
 import {
   handleApp,
+  handleClientFields,
   handleCompanies,
   handleInvoiceDetail,
   handleInvoices,
@@ -44,6 +45,9 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === '/api/partners') {
     return handlePartners(req, res);
+  }
+  if (url.pathname === '/api/client-fields') {
+    return handleClientFields(req, res);
   }
   if (url.pathname === '/api/posting-preview') {
     return handlePostingPreview(req, res);

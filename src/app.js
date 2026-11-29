@@ -199,6 +199,49 @@ export async function handleCompanies(req, res) {
   });
 }
 
+// Company is a Karbon custom field on the client (contact or organization). Karbon only returns them
+// one client at a time, so each client is fetched once, 8 in parallel, and kept for 15 minutes.
+const CLIENT_FIELDS_TTL = 15 * 60 * 1000;
+const clientFieldsCache = new Map();
+
+async function clientFields(karbon, keys, { refresh = false } = {}) {
+  const now = Date.now();
+  const missing = keys.filter((key) => refresh || !(clientFieldsCache.get(key)?.at > now - CLIENT_FIELDS_TTL));
+  for (let i = 0; i < missing.length; i += 8) {
+    await Promise.all(missing.slice(i, i + 8).map(async (key) => {
+      try {
+        const { CustomFieldValues = [] } = await karbon.getCustomFieldValues(key);
+        const value = (name) => {
+          const v = CustomFieldValues.find((f) => f.Name === name)?.Value;
+          return (Array.isArray(v) ? v.join(', ') : v) || '';
+        };
+        clientFieldsCache.set(key, { at: Date.now(), company: value('Company') });
+      } catch (err) {
+        console.error(`[app client-fields] ${key}: ${err.message}`);
+      }
+    }));
+  }
+  return Object.fromEntries(keys.map((key) => {
+    const hit = clientFieldsCache.get(key);
+    return [key, hit ? { company: hit.company } : null];
+  }));
+}
+
+// POST /api/client-fields { clientKeys, refresh? } -> { fields: { clientKey: { company } | null } }
+export async function handleClientFields(req, res) {
+  if (!authorized(req, res)) return;
+  if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+  await respond(res, 'client-fields', async () => {
+    const body = await readJson(req).catch((err) => {
+      throw badRequest(err.message);
+    });
+    const keys = [...new Set((Array.isArray(body.clientKeys) ? body.clientKeys : []).filter((k) => typeof k === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(k)))];
+    if (keys.length > 200) throw badRequest('At most 200 clients at a time');
+    const { karbon } = clients();
+    return { fields: await clientFields(karbon, keys, { refresh: body.refresh === true }) };
+  });
+}
+
 // What the page shows about an Odoo invoice. amount is the Odoo amount for this Karbon invoice (see findExisting).
 function odooInfo(move) {
   if (!move) return null;
@@ -243,6 +286,7 @@ export async function handleInvoices(req, res) {
           date: invoice.InvoiceDate?.slice(0, 10) ?? null,
           dueDate: invoice.PaymentDueDate?.slice(0, 10) ?? null,
           client: invoice.Client?.Name ?? '',
+          clientKey: invoice.Client?.ClientKey ?? null,
           currency: invoice.CurrencyCode ?? '',
           total: invoice.InvoiceTotal ?? 0,
           odoo: odooInfo(move),
@@ -663,6 +707,8 @@ ${BRAND_HEAD}
   tr.diff td:first-child { box-shadow: inset 4px 0 0 var(--warn); }
   tbody tr.diff:hover td { background: var(--diff); }
   td.odoo-client { white-space: normal; min-width: 150px; }
+  td.cf { white-space: normal; min-width: 90px; }
+  td.cf .cf-spinner { display: inline-block; width: 13px; height: 13px; border-width: 2px; vertical-align: middle; }
   table.mini select { width: 100%; min-width: 0; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
   table.mini tr.needs-choice td { background: var(--diff); }
   .settings-tools { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
@@ -785,13 +831,14 @@ ${BRAND_HEAD}
         <th data-sort="date"><button class="sort" type="button">Date</button></th>
         <th data-sort="due"><button class="sort" type="button">Due</button></th>
         <th data-sort="client"><button class="sort" type="button">Client</button></th>
+        <th data-sort="company"><button class="sort" type="button">Company</button></th>
         <th data-sort="karbonAmount" class="num"><button class="sort" type="button">Karbon amount</button></th>
         <th data-sort="odooAmount" class="num"><button class="sort" type="button">Odoo amount</button></th>
         <th data-sort="odooInvoice"><button class="sort" type="button">Odoo invoice</button></th>
         <th data-sort="odooClient"><button class="sort" type="button">Odoo client</button></th>
         <th class="actions"><span class="sr-only">Details</span></th>
       </tr></thead>
-      <tbody id="rows"><tr class="loading-row"><td colspan="10"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr></tbody>
+      <tbody id="rows"><tr class="loading-row"><td colspan="11"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr></tbody>
     </table>
   </div>
   <div class="more"><button id="more" hidden>Load more</button></div>
@@ -866,7 +913,7 @@ ${BRAND_HEAD}
 </dialog>
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { invoices: [], selected: new Set(), results: new Map(), skip: 0, total: null, hasMore: false, odooUrl: '', busy: false, loading: null, loadingAll: false, sort: null };
+const state = { invoices: [], selected: new Set(), results: new Map(), skip: 0, total: null, hasMore: false, odooUrl: '', busy: false, loading: null, loadingAll: false, sort: null, clientFields: new Map() };
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const money = (n, cur) => { try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: cur || 'USD' }).format(n); } catch { return (cur + ' ' + n).trim(); } };
@@ -904,12 +951,44 @@ function filters() {
 }
 const filtersActive = (f) => Boolean(f.q || f.dateFrom || f.dateTo || f.dueFrom || f.dueTo || f.amountMin != null || f.amountMax != null || f.diffOnly);
 
+// Company (a Karbon custom field on the client). Fetched in the background after the list loads, only
+// for clients not fetched yet; refresh re-reads them (Reload), so edits made in Karbon show up.
+const clientFieldOf = (inv, field) => state.clientFields.get(inv.clientKey)?.[field] ?? '';
+
+function clientFieldCell(inv, field) {
+  if (!inv.clientKey) return '';
+  const entry = state.clientFields.get(inv.clientKey);
+  if (entry === undefined || entry === 'loading') return '<span class="spinner cf-spinner" role="status" aria-label="Loading company from Karbon" title="Loading from Karbon"></span>';
+  return esc(entry ? entry[field] : '');
+}
+
+let clientFieldsRun = 0;
+async function loadClientFields({ refresh = false } = {}) {
+  const run = ++clientFieldsRun;
+  const keys = [...new Set(state.invoices.map((inv) => inv.clientKey).filter(Boolean))].filter((k) => refresh || !state.clientFields.has(k));
+  for (const key of keys) state.clientFields.set(key, 'loading');
+  render();
+  for (let i = 0; i < keys.length; i += 50) {
+    const batch = keys.slice(i, i + 50);
+    try {
+      const { fields } = await api('api/client-fields', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientKeys: batch, refresh }) });
+      for (const key of batch) state.clientFields.set(key, fields[key] || null);
+    } catch (err) {
+      for (const key of batch) state.clientFields.set(key, null);
+      console.error('Could not load Company: ' + err.message);
+    }
+    if (run !== clientFieldsRun) return;
+    render();
+  }
+}
+
 // What each sortable column sorts by. Missing values (e.g. no Odoo invoice yet) always go last.
 const SORT_VALUES = {
   number: (inv) => inv.number,
   date: (inv) => inv.date,
   due: (inv) => inv.dueDate,
   client: (inv) => inv.client,
+  company: (inv) => clientFieldOf(inv, 'company'),
   karbonAmount: (inv) => inv.total,
   odooAmount: (inv) => inv.odoo?.amount,
   odooInvoice: (inv) => (inv.odoo ? inv.odoo.name || 'Draft #' + inv.odoo.id : null),
@@ -955,7 +1034,7 @@ function filtered() {
     // "Only amount differences" shows invoices in Odoo, so it overrides "Hide invoices already in Odoo".
     if (f.diffOnly) { if (!amountDiffers(inv)) return false; }
     else if ($('hideSent').checked && inv.odoo && !state.results.has(inv.key)) return false;
-    if (f.q && ![inv.number, inv.client, inv.odoo?.partner].some((v) => String(v || '').toLowerCase().includes(f.q))) return false;
+    if (f.q && ![inv.number, inv.client, inv.odoo?.partner, clientFieldOf(inv, 'company')].some((v) => String(v || '').toLowerCase().includes(f.q))) return false;
     if (f.dateFrom && !(inv.date >= f.dateFrom)) return false;
     if (f.dateTo && !(inv.date <= f.dateTo)) return false;
     if (f.dueFrom && !(inv.dueDate >= f.dueFrom)) return false;
@@ -1271,7 +1350,7 @@ function render() {
   const rows = visible();
   $('table').classList.toggle('reloading', state.loading === 'reload' && state.invoices.length > 0);
   if (state.loading === 'reload' && !state.invoices.length) {
-    $('rows').innerHTML = '<tr class="loading-row"><td colspan="10"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr>';
+    $('rows').innerHTML = '<tr class="loading-row"><td colspan="11"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr>';
   } else $('rows').innerHTML = rows.map((inv) => {
     const done = inOdoo(inv);
     const diff = amountDiffers(inv);
@@ -1279,11 +1358,13 @@ function render() {
       '<td><input type="checkbox" data-key="' + esc(inv.key) + '"' + (state.selected.has(inv.key) ? ' checked' : '') + (done || state.busy ? ' disabled' : '') + ' aria-label="Select ' + esc(inv.number) + '"></td>' +
       '<td>' + esc(inv.number) + '</td>' +
       '<td>' + esc(inv.date) + '</td><td>' + esc(inv.dueDate) + '</td>' +
-      '<td class="client">' + esc(inv.client) + '</td><td class="num">' + esc(money(inv.total, inv.currency)) + '</td>' +
+      '<td class="client">' + esc(inv.client) + '</td>' +
+      '<td class="cf">' + clientFieldCell(inv, 'company') + '</td>' +
+      '<td class="num">' + esc(money(inv.total, inv.currency)) + '</td>' +
       '<td class="num">' + odooAmountCell(inv) + '</td>' +
       '<td>' + odooCell(inv) + '</td><td class="odoo-client">' + odooClientCell(inv) + '</td>' +
       '<td class="actions"><button class="eye" type="button" data-view="' + esc(inv.key) + '" title="View invoice details" aria-label="View details of ' + esc(inv.number) + '">' + EYE_ICON + '</button></td></tr>';
-  }).join('') || '<tr><td colspan="10" style="color:var(--muted)">No invoices to show.</td></tr>';
+  }).join('') || '<tr><td colspan="11" style="color:var(--muted)">No invoices to show.</td></tr>';
 
   const selectable = rows.filter((inv) => !inOdoo(inv));
   $('all').checked = selectable.length > 0 && selectable.every((inv) => state.selected.has(inv.key));
@@ -1382,6 +1463,8 @@ async function loadInvoices({ append }) {
     if (page.odooError) setStatus('Odoo is unreachable (' + page.odooError + '), so invoices already in Odoo cannot be marked. Check ODOO_URL.', true);
     else setStatus(loadedSummary());
     ok = true;
+    loadClientFields({ refresh: !append && state.reloadFields === true });
+    state.reloadFields = false;
   } catch (err) {
     setStatus('Could not load invoices: ' + err.message, true);
   } finally {
@@ -1587,7 +1670,7 @@ const excelDate = (iso) => (iso ? (Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) -
 
 function buildXlsx(rows) {
   const cols = [
-    ['Invoice', 'text', 12], ['Invoice date', 'date', 13], ['Due date', 'date', 13], ['Client', 'text', 36], ['Currency', 'text', 10],
+    ['Invoice', 'text', 12], ['Invoice date', 'date', 13], ['Due date', 'date', 13], ['Client', 'text', 36], ['Company', 'text', 20], ['Currency', 'text', 10],
     ['Karbon amount', 'money', 15], ['Odoo amount', 'money', 15], ['Difference', 'money', 13], ['Odoo invoice', 'text', 18],
     ['Odoo status', 'text', 12], ['Odoo company', 'text', 20], ['Odoo client', 'text', 36],
   ];
@@ -1604,7 +1687,7 @@ function buildXlsx(rows) {
     const o = inv.odoo;
     const shade = amountDiffers(inv) ? 3 : 0;
     const values = [
-      inv.number, excelDate(inv.date), excelDate(inv.dueDate), inv.client, inv.currency, inv.total,
+      inv.number, excelDate(inv.date), excelDate(inv.dueDate), inv.client, clientFieldOf(inv, 'company'), inv.currency, inv.total,
       o?.amount ?? null, o && o.amount != null ? Math.round((o.amount - inv.total) * 100) / 100 : null,
       o ? o.name || 'Draft #' + o.id : '', o ? ({ draft: 'Draft', posted: 'Posted' })[o.state] || o.state : '', o?.company || '', o?.partner || '',
     ];
@@ -1715,7 +1798,7 @@ $('sendForm').addEventListener('submit', confirmSend);
 $('dlgCancel').addEventListener('click', () => $('sendDialog').close());
 $('partnerSearch').addEventListener('input', () => { clearTimeout(partnerTimer); partnerTimer = setTimeout(searchPartners, 250); });
 $('more').addEventListener('click', () => loadInvoices({ append: true }));
-$('reload').addEventListener('click', () => loadInvoices({ append: false }));
+$('reload').addEventListener('click', () => { state.reloadFields = true; loadInvoices({ append: false }); });
 $('logout').addEventListener('click', async () => {
   setMenu(false); await fetch('api/logout', { method: 'POST' }); location.href = '/login'; });
 
