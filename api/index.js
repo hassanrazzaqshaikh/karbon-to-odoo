@@ -1,4 +1,4 @@
-// Vercel function for GET / (rewritten from that path in vercel.json): the invoice picker page.
-import { handleApp } from '../src/app.js';
+// The one Vercel function: every path is rewritten here by vercel.json and routed by src/router.js.
+import { route } from '../src/router.js';
 
-export default handleApp;
+export default route;

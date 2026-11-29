@@ -1,13 +1,10 @@
 {
   "framework": null,
   "rewrites": [
-    { "source": "/", "destination": "/api/index" },
-    { "source": "/health", "destination": "/api/health" },
-    { "source": "/status", "destination": "/api/status" },
-    { "source": "/login", "destination": "/api/login" }
+    { "source": "/", "destination": "/api/index?__route=" },
+    { "source": "/:path(.*)", "destination": "/api/index?__route=:path" }
   ],
   "functions": {
-    "api/invoices.js": { "maxDuration": 30 },
-    "api/push.js": { "maxDuration": 60 }
+    "api/index.js": { "maxDuration": 60 }
   }
 }

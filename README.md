@@ -68,7 +68,9 @@ replaced with `***`. Response bodies can contain client names and amounts.
 
 ## Deploying to Vercel
 
-`api/` holds the Vercel functions and `vercel.json` maps `/`, `/login`, `/status` and `/health` to them.
+Vercel runs the whole app as one function, `api/index.js`: `vercel.json` rewrites every path to it and `src/router.js`
+routes the request (the same router `npm start` uses). One function keeps the app within the Hobby plan's limit of
+12 functions per deployment, so new routes go in `src/router.js`, not in new files under `api/`.
 
 `.env` is not deployed: add `KARBON_ACCESS_KEY`, `KARBON_BEARER_TOKEN`, `SESSION_SECRET` and the `ODOO_*` vars
 under Project Settings > Environment Variables, then redeploy.
