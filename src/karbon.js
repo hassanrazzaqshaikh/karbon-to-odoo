@@ -1,4 +1,14 @@
 // Minimal client for the Karbon v3 REST API (OData-style paging via @odata.nextLink).
+import { logged } from './apilog.js';
+
+const readable = (url) => {
+  try {
+    return decodeURIComponent(url);
+  } catch {
+    return url;
+  }
+};
+
 export class KarbonClient {
   constructor({ baseUrl, accessKey, bearerToken }) {
     this.baseUrl = baseUrl;
@@ -9,21 +19,24 @@ export class KarbonClient {
     };
   }
 
+  // Every call is logged (request and response, see apilog.js). Headers carry the tokens and are never logged.
   async request(method, pathOrUrl, body) {
     const url = pathOrUrl.startsWith('http') ? pathOrUrl : `${this.baseUrl}${pathOrUrl}`;
-    const res = await fetch(url, {
-      method,
-      headers: body ? { ...this.headers, 'Content-Type': 'application/json' } : this.headers,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    if (!res.ok) {
+    const shown = url.startsWith(this.baseUrl) ? url.slice(this.baseUrl.length) : url;
+    return logged({ service: 'karbon', action: `${method} ${readable(shown)}`, request: body }, async () => {
+      const res = await fetch(url, {
+        method,
+        headers: body ? { ...this.headers, 'Content-Type': 'application/json' } : this.headers,
+        body: body ? JSON.stringify(body) : undefined,
+      });
       const text = await res.text();
-      const err = new Error(`Karbon ${res.status} ${res.statusText} on ${method} ${url}: ${text}`);
-      err.status = res.status;
-      throw err;
-    }
-    const text = await res.text();
-    return text ? JSON.parse(text) : null;
+      if (!res.ok) {
+        const err = new Error(`Karbon ${res.status} ${res.statusText} on ${method} ${url}: ${text}`);
+        err.status = res.status;
+        throw err;
+      }
+      return { status: res.status, body: text ? JSON.parse(text) : null, size: text.length };
+    });
   }
 
   get(pathOrUrl) {
@@ -81,6 +94,15 @@ export class KarbonClient {
     // An invoice approved between two page fetches can shift a page; drop the duplicate that causes.
     const seen = new Set();
     return [first, ...pages].flatMap((page) => page.invoices).filter((invoice) => !seen.has(invoice.InvoiceKey) && seen.add(invoice.InvoiceKey));
+  }
+
+  // Names of all work types set up in Karbon (Settings > Work types), cached for a few minutes.
+  async listWorkTypes() {
+    if (!this.workTypesCache || Date.now() - this.workTypesCache.at > 5 * 60 * 1000) {
+      const settings = await this.get('/TenantSettings');
+      this.workTypesCache = { at: Date.now(), names: (settings.WorkTypes ?? []).map((w) => w.Name).filter(Boolean).sort((a, b) => a.localeCompare(b)) };
+    }
+    return this.workTypesCache.names;
   }
 
   // Everything Karbon has on one invoice: lines, payments, and the work items, services and expenses behind it

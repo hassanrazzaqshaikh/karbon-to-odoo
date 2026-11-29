@@ -1,4 +1,6 @@
 // Minimal Odoo JSON-RPC client (works with Odoo Online and self-hosted, v14+).
+import { logged, redactOdooArgs } from './apilog.js';
+
 export class OdooClient {
   constructor({ url, db, username, apiKey }) {
     this.url = url;
@@ -11,26 +13,34 @@ export class OdooClient {
     this.precisionCache = null;
   }
 
+  // Every call is logged (request and response, see apilog.js). Model calls show as "model method" with only their
+  // arguments; login calls show with the password replaced, so no secret reaches the log.
   async rpc(service, method, args) {
-    const res = await fetch(`${this.url}/jsonrpc`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'call',
-        params: { service, method, args },
-        id: ++this.requestId,
-      }),
+    const isModelCall = service === 'object' && method === 'execute_kw';
+    const action = isModelCall ? `${args[3]} ${args[4]}` : `${service}.${method}`;
+    const request = isModelCall ? { args: args[5], kwargs: args[6] } : redactOdooArgs(service, method, args);
+    return logged({ service: 'odoo', action, request }, async () => {
+      const res = await fetch(`${this.url}/jsonrpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'call',
+          params: { service, method, args },
+          id: ++this.requestId,
+        }),
+      });
+      if (!res.ok) {
+        throw Object.assign(new Error(`Odoo HTTP ${res.status} ${res.statusText}`), { status: res.status });
+      }
+      const text = await res.text();
+      const data = JSON.parse(text);
+      if (data.error) {
+        const detail = data.error.data?.message || data.error.message;
+        throw Object.assign(new Error(`Odoo error: ${detail}`), { status: res.status });
+      }
+      return { status: res.status, body: data.result, size: text.length };
     });
-    if (!res.ok) {
-      throw new Error(`Odoo HTTP ${res.status} ${res.statusText}`);
-    }
-    const data = await res.json();
-    if (data.error) {
-      const detail = data.error.data?.message || data.error.message;
-      throw new Error(`Odoo error: ${detail}`);
-    }
-    return data.result;
   }
 
   async login() {

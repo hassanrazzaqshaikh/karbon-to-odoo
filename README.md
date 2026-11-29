@@ -55,6 +55,17 @@ number, invoice date, due date, amount, or amount differences only; they search 
 - `ODOO_JOURNAL_ID` only applies to invoices in that journal's company; other companies use their default sales journal.
 - `/status` shows whether the Karbon, Odoo and sign-in settings are present; `/health` returns the version.
 
+## API logging
+
+Every call to Karbon and Odoo is logged with its request and response: one line when it is sent (method and URL for
+Karbon, model and method with arguments for Odoo) and one when it returns (status, duration, size and the response).
+They go to the console (the Vercel **Logs** tab when deployed) and, locally, to `logs/api.log` as JSON lines.
+Secrets are never logged: Karbon's tokens travel in headers, which aren't logged, and the Odoo password or API key is
+replaced with `***`. Response bodies can contain client names and amounts.
+
+- `API_LOG`: `full` (default, request and response bodies), `summary` (one line per call, no bodies) or `off`.
+- `API_LOG_MAX`: characters kept of each body (default 2000); longer ones are cut with a note.
+
 ## Deploying to Vercel
 
 `api/` holds the Vercel functions and `vercel.json` maps `/`, `/login`, `/status` and `/health` to them.

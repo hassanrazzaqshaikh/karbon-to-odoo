@@ -5,6 +5,7 @@ import { loadConfig } from './config.js';
 import { KarbonClient } from './karbon.js';
 import { OdooClient } from './odoo.js';
 import { createOdooInvoice, findExisting, invoiceRef } from './sync.js';
+import { canConfigure, companyMapping, defaultIncomeAccount, incomeAccounts, readAccountMap, suggestAccounts, writeCompanyAccountMap } from './accounts.js';
 import { APP_NAME, BRAND_CSS, BRAND_HEAD, LOGO_SVG, TAGLINE } from './brand.js';
 import { send, versionLabel } from './http.js';
 
@@ -167,7 +168,7 @@ export async function handleLogin(req, res) {
       throw Object.assign(new Error('Your Odoo user is not allowed to create customer invoices'), { status: 403 });
     }
     const [user] = await odoo.searchRead('res.users', [['id', '=', uid]], ['name']);
-    const session = { uid, login, name: user?.name || login, exp: Date.now() + SESSION_HOURS * 3600 * 1000 };
+    const session = { uid, login, name: user?.name || login, canConfigure: await canConfigure(odoo, uid).catch(() => false), exp: Date.now() + SESSION_HOURS * 3600 * 1000 };
     const data = Buffer.from(JSON.stringify(session)).toString('base64url');
     res.setHeader('Set-Cookie', sessionCookie(req, `${data}.${sign(data)}`, SESSION_HOURS * 3600));
     console.log(`[app login] ${login} (uid ${uid}) signed in`);
@@ -254,12 +255,25 @@ export async function handleInvoices(req, res) {
 // GET /api/invoice?key=KEY -> one Karbon invoice in full (lines, work items with time entries, services, expenses,
 // payments) plus the Odoo invoice it was sent to, for the details window.
 export async function handleInvoiceDetail(req, res) {
-  if (!authorized(req, res)) return;
+  const user = authorized(req, res);
+  if (!user) return;
   await respond(res, 'invoice', async () => {
-    const key = (new URL(req.url, 'http://x').searchParams.get('key') || '').trim();
+    const params = new URL(req.url, 'http://x').searchParams;
+    const key = (params.get('key') || '').trim();
     if (!/^[A-Za-z0-9_-]{4,64}$/.test(key)) throw badRequest('A valid invoice key is required');
     const { karbon, odoo } = clients();
     const inv = await karbon.getInvoiceDetails(key);
+    // Work types with no income account mapped for the company chosen in the header, so the window can warn.
+    let unmappedWorkTypes = [];
+    const companyId = positiveInt(params.get('companyId'));
+    if (companyId) {
+      try {
+        const { list } = await userCompanies(odoo, user);
+        if (list.some((c) => c.id === companyId)) unmappedWorkTypes = suggestAccounts([inv], (await companyMapping(odoo, companyId)).mapping)[0].unmapped;
+      } catch (err) {
+        console.error(`[app invoice] mapping check failed: ${err.message}`);
+      }
+    }
     let odooDetails = null;
     let odooError = null;
     try {
@@ -317,6 +331,7 @@ export async function handleInvoiceDetail(req, res) {
       payments: (inv.Payments ?? []).map((p) => ({ reference: p.PaymentReference ?? null, type: p.PaymentType ?? null, date: p.PaymentDate?.slice(0, 10) ?? null, amount: money(p.Amount) })),
       odoo: odooDetails,
       odooError,
+      unmappedWorkTypes,
     };
   });
 }
@@ -369,6 +384,97 @@ export async function handlePartners(req, res) {
   });
 }
 
+// The income account for each invoice. Every work type must be mapped (Settings); an invoice whose work types map to
+// different accounts uses the one chosen in the Send window (accounts = { invoiceKey: accountId }). Only an invoice
+// with no work type at all keeps the journal's default account.
+async function resolveAccounts(odoo, companyId, invoices, chosen) {
+  const { mapping, allowed } = await companyMapping(odoo, companyId);
+  const result = {};
+  for (const suggestion of suggestAccounts(invoices, mapping)) {
+    if (suggestion.unmapped.length) {
+      throw badRequest(`${suggestion.number}: no income account is mapped for ${suggestion.unmapped.join(', ')}. An accounting manager can map it in Settings.`);
+    }
+    const picked = chosen && typeof chosen === 'object' && Object.hasOwn(chosen, suggestion.key) ? chosen[suggestion.key] : undefined;
+    let accountId = suggestion.accountId;
+    if (picked !== undefined && picked !== null && picked !== 0) {
+      accountId = positiveInt(picked);
+      if (!allowed.has(accountId)) throw badRequest(`That income account can't be used for ${suggestion.number} in this company`);
+    } else if (suggestion.needsChoice) {
+      throw badRequest(`${suggestion.number} mixes work types (${suggestion.workTypes.join(', ')}): choose its income account in the Send window`);
+    }
+    if (accountId) result[suggestion.key] = accountId;
+  }
+  return result;
+}
+
+// POST /api/posting-preview { invoiceKeys, companyId } -> the income account each invoice would post to, for the Send window.
+export async function handlePostingPreview(req, res) {
+  const user = authorized(req, res);
+  if (!user) return;
+  if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+  await respond(res, 'posting-preview', async () => {
+    const body = await readJson(req).catch((err) => {
+      throw badRequest(err.message);
+    });
+    const keys = [...new Set((Array.isArray(body.invoiceKeys) ? body.invoiceKeys : []).filter((k) => typeof k === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(k)))];
+    if (!keys.length) throw badRequest('invoiceKeys is required');
+    if (keys.length > MAX_COMBINED) throw badRequest(`At most ${MAX_COMBINED} invoices at a time`);
+    const { karbon, odoo, config } = clients();
+    const companyId = await allowedCompany(odoo, user, body.companyId);
+    const invoices = [];
+    for (let i = 0; i < keys.length; i += 5) invoices.push(...(await Promise.all(keys.slice(i, i + 5).map((k) => karbon.getInvoiceDetails(k)))));
+    const [{ mapping, accounts }, defaultAccount] = await Promise.all([
+      companyMapping(odoo, companyId),
+      defaultIncomeAccount(odoo, companyId, config.odoo.journalId),
+    ]);
+    const rows = suggestAccounts(invoices, mapping);
+    return {
+      accounts,
+      defaultAccount,
+      unmappedWorkTypes: [...new Set(rows.flatMap((row) => row.unmapped))].sort(),
+      invoices: rows,
+    };
+  });
+}
+
+// GET  /api/settings?companyId=N -> Karbon work types, the company's income accounts and the current mapping.
+// POST /api/settings { companyId, mapping: { workType: accountId } } -> saves that company's mapping.
+// Only Odoo accounting managers and administrators, checked on every call.
+export async function handleSettings(req, res) {
+  const user = authorized(req, res);
+  if (!user) return;
+  if (!['GET', 'POST'].includes(req.method)) return send(res, 405, { error: 'Method not allowed' });
+  await respond(res, 'settings', async () => {
+    const { karbon, odoo, config } = clients();
+    if (!(await canConfigure(odoo, user.uid))) throw Object.assign(new Error('Only Odoo accounting managers can change these settings'), { status: 403 });
+    if (req.method === 'GET') {
+      const companyId = await allowedCompany(odoo, user, new URL(req.url, 'http://x').searchParams.get('companyId'));
+      const [workTypes, accounts, defaultAccount, map] = await Promise.all([
+        karbon.listWorkTypes(),
+        incomeAccounts(odoo, companyId),
+        defaultIncomeAccount(odoo, companyId, config.odoo.journalId),
+        readAccountMap(odoo),
+      ]);
+      return { companyId, workTypes, accounts, defaultAccount, mapping: map[String(companyId)] ?? {} };
+    }
+    const body = await readJson(req).catch((err) => {
+      throw badRequest(err.message);
+    });
+    const companyId = await allowedCompany(odoo, user, body.companyId);
+    const allowed = new Set((await incomeAccounts(odoo, companyId)).map((a) => a.id));
+    const mapping = {};
+    for (const [workType, accountId] of Object.entries(body.mapping && typeof body.mapping === 'object' ? body.mapping : {})) {
+      if (accountId === null || accountId === 0 || accountId === '') continue;
+      const id = positiveInt(accountId);
+      if (!allowed.has(id)) throw badRequest(`The account chosen for "${workType}" can't be used in this company`);
+      mapping[String(workType).slice(0, 200)] = id;
+    }
+    await writeCompanyAccountMap(odoo, companyId, mapping);
+    console.log(`[app settings] ${user.login} saved ${Object.keys(mapping).length} income account mapping(s) for company ${companyId}`);
+    return { ok: true, saved: Object.keys(mapping).length };
+  });
+}
+
 // POST /api/push { invoiceKeys, companyId, partnerId? } -> creates one Odoo invoice in the chosen company from those
 // Karbon invoices (one key, or several to combine), for the chosen Odoo customer, or the one matching the Karbon client
 // name when no partnerId is given. { invoiceKey } is accepted for a single invoice.
@@ -401,13 +507,14 @@ export async function handlePush(req, res) {
     const log = (message) => console.log(`[app push ${invoiceKeys.join(',')} by ${user.login}] ${message}`);
     const invoices = [];
     for (const key of invoiceKeys) {
-      const invoice = await karbon.getInvoice(key);
+      const invoice = await karbon.getInvoiceDetails(key);
       if (invoice.InvoiceStatus !== 'Approved') {
         throw badRequest(`Invoice ${invoice.InvoiceNumber} is ${invoice.InvoiceStatus} in Karbon, only approved invoices are sent`);
       }
       invoices.push(invoice);
     }
-    const result = await createOdooInvoice({ invoices, karbon, odoo, config, companyId, partnerId, log });
+    const accountByKey = await resolveAccounts(odoo, companyId, invoices, body.accounts);
+    const result = await createOdooInvoice({ invoices, karbon, odoo, config, companyId, partnerId, accountByKey, log });
     // Fresh Odoo details for every invoice sent, so the rows show the Odoo invoice, client and amount straight away.
     const existing = await findExisting(odoo, invoices);
     const odooByKey = Object.fromEntries(invoices.map((invoice) => [invoice.InvoiceKey, odooInfo(existing.get(invoiceRef(invoice)))]));
@@ -426,11 +533,16 @@ export async function handlePush(req, res) {
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 // GET / -> the picker page. All data is loaded by the page from the JSON endpoints above.
-export function handleApp(req, res) {
+export async function handleApp(req, res) {
   const user = authorized(req, res, { page: true });
   if (!user) return;
+  // Checked on every page load, so sessions from before a rights change (or before Settings existed) still get it.
+  const allowed = await canConfigure(clients().odoo, user.uid).catch((err) => {
+    console.error(`[app] settings rights check failed: ${err.message}`);
+    return false;
+  });
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(PAGE.replace('__VERSION__', escapeHtml(versionLabel)).replace('__USER__', escapeHtml(user.name)));
+  res.end(PAGE.replace('__VERSION__', () => escapeHtml(versionLabel)).replace('__USER__', () => escapeHtml(user.name)).replace('__CAN_CONFIGURE__', () => (allowed ? 'true' : 'false')));
 }
 
 // GET /login -> the sign-in page, or straight to the picker when already signed in.
@@ -492,8 +604,20 @@ ${BRAND_HEAD}
   .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); white-space: normal; }
   a { color: var(--accent); }
   .more { text-align: center; padding-bottom: 24px; }
-  .user { color: var(--muted); }
-  .user strong { color: var(--fg); font-weight: 500; }
+  .user-menu { position: relative; }
+  .user-btn { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 4px 12px 4px 4px; }
+  .user-btn .name { font-weight: 500; }
+  .user-btn .caret { color: var(--muted); font-size: 11px; }
+  .avatar { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--wood); color: #fff; font-size: 12px; font-weight: 700; }
+  .menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 190px; padding: 6px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 28px rgba(43, 33, 27, 0.16); z-index: 5; }
+  .menu[hidden] { display: none; }
+  .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 8px 10px; border-radius: 6px; }
+  .menu button[hidden] { display: none; }
+  .menu button:hover, .menu button:focus-visible { background: var(--row-hover); }
+  .company-pick { display: flex; flex-direction: column; gap: 5px; margin: 0 0 14px; }
+  .company-pick label, .settings-company label { font-size: 12px; font-weight: 500; color: var(--muted); }
+  .company-pick select, .settings-company select { font: inherit; height: 38px; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0 10px; }
+  .settings-company { display: flex; align-items: center; gap: 8px; margin: 4px 0 0; }
   button.link { border: 0; background: none; padding: 0; color: var(--accent); }
   footer { color: var(--muted); font-size: 12px; padding: 0 0 24px; display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; }
   dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--fg); box-shadow: 0 20px 50px rgba(43, 33, 27, 0.25); }
@@ -539,6 +663,27 @@ ${BRAND_HEAD}
   tr.diff td:first-child { box-shadow: inset 4px 0 0 var(--warn); }
   tbody tr.diff:hover td { background: var(--diff); }
   td.odoo-client { white-space: normal; min-width: 150px; }
+  table.mini select { width: 100%; min-width: 0; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+  table.mini tr.needs-choice td { background: var(--diff); }
+  .settings-tools { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
+  .settings-tools input { flex: 1; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+  .account-list { margin-top: 8px; }
+  .combo { position: relative; }
+  .combo::after { content: '▾'; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 11px; pointer-events: none; }
+  .combo-input { width: 100%; min-width: 0; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 28px 5px 8px; }
+  .combo-input:focus { border-color: var(--wood); }
+  .combo-list { position: absolute; left: 0; right: 0; top: calc(100% + 2px); max-height: 240px; overflow-y: auto; margin: 0; padding: 4px; list-style: none; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 28px rgba(43, 33, 27, 0.16); z-index: 10; }
+  .combo-list[hidden] { display: none; }
+  .combo-list li { padding: 6px 8px; border-radius: 5px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .combo-list li.active { background: var(--row-hover); }
+  .combo-list li[aria-selected="true"] { color: var(--accent); font-weight: 500; }
+  .combo-list li.combo-empty { color: var(--muted); cursor: default; }
+  .dlg-warning { background: var(--diff); border-left: 4px solid var(--warn); border-radius: 8px; padding: 10px 14px; margin: 0 0 14px; }
+  .dlg-warning[hidden] { display: none; }
+  .dlg-warning strong { color: var(--fg); }
+  .dlg-warning .link { margin-left: 4px; text-decoration: underline; font-weight: 500; }
+  .not-mapped { color: var(--bad); font-weight: 500; }
+  tr.highlight td { background: var(--diff); }
   th.actions, td.actions { width: 1%; text-align: center; padding-left: 4px; padding-right: 10px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .eye { display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border-radius: 6px; color: var(--wood); background: transparent; border: 1px solid transparent; }
@@ -565,7 +710,8 @@ ${BRAND_HEAD}
   .work-title strong { font-size: 1.02rem; }
   .chip { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--fg); }
   .chip b { font-weight: 500; color: var(--muted); }
-  .detail .muted { color: var(--muted); font-size: 12px; }
+  .detail .muted, .account-list .muted { color: var(--muted); font-size: 12px; }
+  .account-list .muted { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
   @media (max-width: 760px) { .kv { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   td.client { min-width: 170px; }
   th, td { padding-left: 8px; padding-right: 8px; }
@@ -578,10 +724,16 @@ ${BRAND_HEAD}
   <div class="wrap">
     <div class="bar">
       <a class="brand" href="/">${LOGO_SVG}<span><span class="brand-name">${APP_NAME}</span><span class="brand-tag">${TAGLINE}</span></span></a>
-      <span class="user"><strong>__USER__</strong> · <button id="logout" class="link">Sign out</button></span>
-      <label for="company">Odoo company</label>
-      <select id="company"><option value="">Loading…</option></select>
       <button id="send" class="primary" disabled>Send to Odoo</button>
+      <div class="user-menu">
+        <button id="userBtn" class="user-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="userMenu">
+          <span class="avatar" id="userInitials" aria-hidden="true"></span><span class="name" id="userName">__USER__</span><span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="userMenu" class="menu" role="menu" hidden>
+          <button id="settingsBtn" type="button" role="menuitem" hidden>Settings</button>
+          <button id="logout" type="button" role="menuitem">Sign out</button>
+        </div>
+      </div>
     </div>
     <div class="filters">
       <div class="field">
@@ -645,6 +797,20 @@ ${BRAND_HEAD}
   <div class="more"><button id="more" hidden>Load more</button></div>
   <footer><span>Approved Karbon invoices, newest first</span><span>${APP_NAME} __VERSION__ · Teakwood Global Services</span></footer>
 </main>
+<dialog id="settingsDialog" class="detail" aria-labelledby="settingsTitle">
+  <form id="settingsForm" method="dialog">
+    <div class="dlg-head detail-head">
+      <div><h2 id="settingsTitle">Income accounts by work type</h2><p class="settings-company"><label for="settingsCompany">Odoo company</label><select id="settingsCompany"></select></p></div>
+      <button type="button" id="settingsClose" class="icon-btn" aria-label="Close">×</button>
+    </div>
+    <div class="dlg-body" id="settingsBody"></div>
+    <div class="dlg-foot">
+      <span id="settingsError" class="error" role="alert"></span>
+      <button type="button" id="settingsCancel">Cancel</button>
+      <button type="submit" id="settingsSave" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="detailDialog" class="detail" aria-labelledby="detailTitle">
   <div class="dlg-head detail-head">
     <div><h2 id="detailTitle">Invoice</h2><p id="detailSub"></p></div>
@@ -660,6 +826,11 @@ ${BRAND_HEAD}
       <p id="dlgSummary"></p>
     </div>
     <div class="dlg-body">
+      <div class="company-pick">
+        <label for="company">Post to Odoo company</label>
+        <select id="company"><option value="">Loading…</option></select>
+      </div>
+      <div id="dlgWarning" class="dlg-warning" role="alert" hidden></div>
       <strong>Odoo customer</strong>
       <label class="option"><input type="radio" name="mode" value="match" checked>
         <span>Match each invoice's Karbon client<small>Uses the Odoo customer with the same name, and creates it if missing.</small></span></label>
@@ -680,6 +851,10 @@ ${BRAND_HEAD}
           <span>One Odoo invoice per Karbon invoice</span></label>
         <label class="option"><input type="radio" name="split" value="combine">
           <span>Combine into one Odoo invoice<small>Each Karbon invoice becomes a section, followed by its lines. Needs one customer and one currency.</small></span></label>
+      </div>
+      <div class="group">
+        <strong>Income account</strong>
+        <div id="accountList" class="account-list"></div>
       </div>
     </div>
     <div class="dlg-foot">
@@ -791,6 +966,191 @@ function filtered() {
   });
 }
 
+const CAN_CONFIGURE = __CAN_CONFIGURE__;
+let comboSeq = 0;
+
+// Turns a <select> into a searchable dropdown: type to filter, arrows to move, Enter to pick, Esc to close.
+// The select stays in the page (hidden) and holds the value, so code reading select.value keeps working.
+function makeSearchable(select) {
+  const wrap = document.createElement('div');
+  wrap.className = 'combo';
+  const input = document.createElement('input');
+  const list = document.createElement('ul');
+  list.id = 'combo-' + (++comboSeq);
+  list.className = 'combo-list';
+  list.setAttribute('role', 'listbox');
+  list.hidden = true;
+  input.type = 'text';
+  input.className = 'combo-input';
+  input.placeholder = 'Type to search';
+  input.autocomplete = 'off';
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-expanded', 'false');
+  input.setAttribute('aria-controls', list.id);
+  input.setAttribute('aria-label', select.getAttribute('aria-label') || '');
+  select.hidden = true;
+  select.tabIndex = -1;
+  select.after(wrap);
+  wrap.append(input, list);
+
+  let items = [];
+  let active = -1;
+  const showValue = () => { input.value = select.selectedOptions[0] ? select.selectedOptions[0].textContent : ''; };
+  const highlight = () => {
+    list.querySelectorAll('[role=option]').forEach((li, i) => li.classList.toggle('active', i === active));
+    const el = list.querySelector('.active');
+    if (el) { el.scrollIntoView({ block: 'nearest' }); input.setAttribute('aria-activedescendant', el.id); } else input.removeAttribute('aria-activedescendant');
+  };
+  const render = (query) => {
+    const q = query.trim().toLowerCase();
+    items = [...select.options].filter((o) => !q || o.textContent.toLowerCase().includes(q));
+    list.innerHTML = items.map((o, i) => '<li role="option" id="' + list.id + '-' + i + '" data-index="' + i + '"' + (o.value === select.value ? ' aria-selected="true"' : '') + '>' + esc(o.textContent) + '</li>').join('') ||
+      '<li class="combo-empty">No matches</li>';
+    active = items.findIndex((o) => o.value === select.value);
+    if (q && active < 0 && items.length) active = 0;
+    highlight();
+  };
+  const open = () => { render(''); list.hidden = false; input.setAttribute('aria-expanded', 'true'); input.select(); };
+  const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); showValue(); };
+  const choose = (option) => {
+    if (option && option.value !== select.value) { select.value = option.value; select.dispatchEvent(new Event('change', { bubbles: true })); }
+    close();
+  };
+  input.addEventListener('focus', open);
+  input.addEventListener('click', () => { if (list.hidden) open(); });
+  input.addEventListener('input', () => { list.hidden = false; input.setAttribute('aria-expanded', 'true'); render(input.value); });
+  input.addEventListener('blur', close);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (list.hidden) open(); else { active = Math.min(items.length - 1, active + 1); highlight(); } }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(0, active - 1); highlight(); }
+    else if (e.key === 'Enter') { if (!list.hidden) { e.preventDefault(); choose(items[active]); } }
+    // Esc closes the list only; without preventDefault it would also close the dialog.
+    else if (e.key === 'Escape' && !list.hidden) { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  // mousedown (not click) so the choice lands before the input loses focus.
+  list.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    const li = e.target.closest('[data-index]');
+    if (li) choose(items[Number(li.dataset.index)]);
+  });
+  showValue();
+}
+let settingsCompany = null;
+
+// Settings: which income account each Karbon work type posts to, per Odoo company. Opened from a Send window
+// warning it follows that window's company.
+async function openSettings(highlight = []) {
+  if ($('sendDialog').open && $('company').value) $('settingsCompany').value = $('company').value;
+  const companyId = Number($('settingsCompany').value);
+  if (!companyId) { setStatus('No Odoo company is available.', true); return; }
+  settingsCompany = companyId;
+  $('settingsError').textContent = '';
+  $('settingsSave').disabled = true;
+  $('settingsBody').innerHTML = '<div class="detail-loading"><span class="spinner big"></span>Loading work types and accounts…</div>';
+  if (!$('settingsDialog').open) $('settingsDialog').showModal();
+  try {
+    const d = await api('api/settings?companyId=' + companyId);
+    const options = (selected) => '<option value="">Not mapped</option>' +
+      d.accounts.map((a) => '<option value="' + a.id + '"' + (a.id === selected ? ' selected' : '') + '>' + esc(a.label) + '</option>').join('');
+    $('settingsBody').innerHTML =
+      '<div class="settings-tools"><input id="settingsFilter" type="search" placeholder="Filter work types" aria-label="Filter work types"><span class="muted" id="settingsCount"></span></div>' +
+      '<table class="mini"><thead><tr><th>Karbon work type</th><th>Income account</th></tr></thead><tbody>' +
+      d.workTypes.map((w) => '<tr data-type="' + esc(w.toLowerCase()) + '"' + (highlight.includes(w) ? ' class="highlight"' : '') + '><td>' + esc(w) + '</td><td><select data-work-type="' + esc(w) + '" aria-label="Income account for ' + esc(w) + '">' + options(d.mapping[w] ?? null) + '</select></td></tr>').join('') +
+      '</tbody></table>';
+    document.querySelectorAll('#settingsBody select').forEach(makeSearchable);
+    updateSettingsCount();
+    $('settingsSave').disabled = false;
+    document.querySelector('#settingsBody tr.highlight')?.scrollIntoView({ block: 'center' });
+  } catch (err) {
+    $('settingsBody').innerHTML = '<p class="bad">' + esc(err.message) + '</p>';
+  }
+}
+
+function updateSettingsCount() {
+  const selects = [...document.querySelectorAll('#settingsBody select')];
+  $('settingsCount').textContent = selects.filter((sel) => sel.value).length + ' of ' + selects.length + ' mapped';
+}
+
+async function saveSettings(e) {
+  e.preventDefault();
+  const mapping = {};
+  for (const sel of document.querySelectorAll('#settingsBody select')) if (sel.value) mapping[sel.dataset.workType] = Number(sel.value);
+  $('settingsSave').disabled = true;
+  $('settingsError').textContent = '';
+  try {
+    const r = await api('api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ companyId: settingsCompany, mapping }) });
+    $('settingsDialog').close();
+    setStatus('Saved: ' + r.saved + ' work type' + (r.saved === 1 ? '' : 's') + ' mapped to an income account.');
+    if ($('sendDialog').open) loadAccountPreview();
+  } catch (err) {
+    $('settingsError').textContent = err.message;
+  } finally {
+    $('settingsSave').disabled = false;
+  }
+}
+
+// Warning shown wherever an invoice has work types with no income account mapped.
+function unmappedWarning(types) {
+  return '<strong>No income account is mapped for: ' + types.map(esc).join(', ') + '.</strong> ' +
+    'Invoices with ' + (types.length === 1 ? 'this work type' : 'these work types') + " can't be sent to Odoo until " + (types.length === 1 ? 'it is' : 'they are') + ' mapped. ' +
+    (CAN_CONFIGURE ? '<button type="button" class="link" data-open-settings="' + esc(JSON.stringify(types)) + '">Open Settings</button>' : 'Ask an accounting manager to map them in Settings.');
+}
+
+// Send window: the income account each selected invoice will post to, suggested from its work type.
+let previewRequest = 0;
+const accountState = { ready: false, blocked: false };
+
+function updateSendButton() {
+  $('dlgSend').disabled = !$('company').value || !accountState.ready || accountState.blocked;
+}
+
+async function loadAccountPreview() {
+  const request = ++previewRequest;
+  accountState.ready = false;
+  accountState.blocked = false;
+  $('dlgWarning').hidden = true;
+  updateSendButton();
+  const box = $('accountList');
+  if (!$('company').value) { box.innerHTML = '<p class="muted">Choose the Odoo company above to check income accounts.</p>'; return; }
+  box.innerHTML = '<p class="muted"><span class="spinner"></span> Checking work types in Karbon…</p>';
+  try {
+    const keys = selectedInvoices().map((inv) => inv.key);
+    const d = await api('api/posting-preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invoiceKeys: keys, companyId: Number($('company').value) }) });
+    if (request !== previewRequest) return;
+    // "Default" is only offered for an invoice with no work type; mapped work types must use a mapped account.
+    const options = (row) => (row.needsChoice ? '<option value="choose" selected>Choose an account…</option>' : '') +
+      (row.workTypes.length ? '' : '<option value="" selected>Default' + (d.defaultAccount ? ' (' + esc(d.defaultAccount.label) + ')' : '') + '</option>') +
+      d.accounts.map((a) => '<option value="' + a.id + '"' + (a.id === row.accountId ? ' selected' : '') + '>' + esc(a.label) + '</option>').join('');
+    const cell = (row) => (row.unmapped.length
+      ? '<span class="not-mapped">Not mapped: ' + esc(row.unmapped.join(', ')) + '</span>'
+      : '<select data-account-for="' + esc(row.key) + '" data-number="' + esc(row.number) + '" aria-label="Income account for ' + esc(row.number) + '">' + options(row) + '</select>');
+    box.innerHTML = '<table class="mini"><thead><tr><th>Invoice</th><th>Work type</th><th>Income account</th></tr></thead><tbody>' +
+      d.invoices.map((row) => '<tr' + (row.needsChoice || row.unmapped.length ? ' class="needs-choice"' : '') + '><td>' + esc(row.number) + '</td><td>' + esc(row.workTypes.join(', ') || 'No work type') + '</td>' +
+        '<td>' + cell(row) + '</td></tr>').join('') +
+      '</tbody></table>';
+    box.querySelectorAll('select').forEach(makeSearchable);
+    accountState.blocked = d.unmappedWorkTypes.length > 0;
+    if (accountState.blocked) { $('dlgWarning').innerHTML = unmappedWarning(d.unmappedWorkTypes); $('dlgWarning').hidden = false; }
+    accountState.ready = true;
+    updateSendButton();
+  } catch (err) {
+    if (request === previewRequest) box.innerHTML = '<p class="bad">Could not check work types: ' + esc(err.message) + '</p>';
+  }
+}
+
+// The chosen account per invoice ({ key: accountId | null }), or an error message when something is missing.
+function chosenAccounts() {
+  if (!accountState.ready) return { error: 'Wait until the income accounts have loaded' };
+  if (accountState.blocked) return { error: 'Map the missing work types in Settings first' };
+  const accounts = {};
+  for (const sel of document.querySelectorAll('#accountList select')) {
+    if (sel.value === 'choose') return { error: sel.dataset.number + ' mixes work types: choose its income account' };
+    accounts[sel.dataset.accountFor] = sel.value ? Number(sel.value) : null;
+  }
+  return { accounts };
+}
+
 const EYE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
 let detailRequest = 0;
 
@@ -802,7 +1162,7 @@ async function openDetail(key) {
   $('detailBody').innerHTML = '<div class="detail-loading"><span class="spinner big"></span>Loading invoice details from Karbon…</div>';
   if (!$('detailDialog').open) $('detailDialog').showModal();
   try {
-    const d = await api('api/invoice?key=' + encodeURIComponent(key));
+    const d = await api('api/invoice?key=' + encodeURIComponent(key) + '&companyId=' + encodeURIComponent($('company').value || ''));
     if (request !== detailRequest) return;
     $('detailTitle').textContent = 'Invoice ' + d.number;
     $('detailSub').textContent = [d.client?.name, d.status].filter(Boolean).join(' · ');
@@ -818,7 +1178,8 @@ function detailHtml(d) {
   const kv = (label, value, wide) => '<div' + (wide ? ' class="wide"' : '') + '><dt>' + esc(label) + '</dt><dd>' + value + '</dd></div>';
   const chip = (label, value) => (value ? '<span class="chip"><b>' + esc(label) + '</b> ' + esc(value) + '</span>' : '');
   const c = d.client || {};
-  let html = '<h3>Invoice</h3><dl class="kv">' +
+  let html = (d.unmappedWorkTypes && d.unmappedWorkTypes.length ? '<div class="dlg-warning" role="alert">' + unmappedWarning(d.unmappedWorkTypes) + '</div>' : '') +
+    '<h3>Invoice</h3><dl class="kv">' +
     kv('Client', '<strong>' + esc(c.name || '') + '</strong>' + (c.type ? ' <span class="muted">(' + esc(c.type) + ')</span>' : ''), true) +
     kv('Invoice date', esc(d.date || '—')) + kv('Due date', esc(d.dueDate || '—')) +
     kv('Address', esc(c.address || '—'), true) + kv('Email', esc(c.email || '—'), true) +
@@ -934,11 +1295,9 @@ function render() {
   $('more').innerHTML = state.loading === 'more' ? '<span class="spinner"></span>Loading more…' : 'Load more';
   $('reload').disabled = state.busy;
   $('export').disabled = state.busy || !rows.length;
-  $('company').disabled = state.busy;
   const n = state.selected.size;
-  const company = $('company').selectedOptions[0];
-  $('send').disabled = state.busy || !n || !$('company').value;
-  $('send').textContent = n ? 'Send ' + n + ' to ' + (($('company').value && company.dataset.name) || 'Odoo') : 'Send to Odoo';
+  $('send').disabled = state.busy || !n;
+  $('send').textContent = n ? 'Send ' + n + ' to Odoo' : 'Send to Odoo';
 }
 
 function loadedSummary() {
@@ -977,13 +1336,31 @@ function clearFilters() {
   render();
 }
 
+// Odoo companies for the Send window (where invoices are posted) and the Settings window (mapping per company).
 async function loadCompanies() {
   const { companies, defaultId } = await api('api/companies');
-  const select = $('company');
-  select.innerHTML = '<option value="">Choose a company…</option>' + companies.map((c) =>
+  const options = companies.map((c) =>
     '<option value="' + c.id + '" data-name="' + esc(c.name) + '">' + esc(c.name) + (c.currency ? ' (' + esc(c.currency) + ')' : '') + '</option>').join('');
-  if (companies.length === 1) select.value = String(companies[0].id);
-  else if (companies.some((c) => c.id === defaultId)) select.value = String(defaultId);
+  $('company').innerHTML = '<option value="">Choose a company…</option>' + options;
+  $('settingsCompany').innerHTML = options;
+  const preselect = companies.length === 1 ? companies[0].id : companies.some((c) => c.id === defaultId) ? defaultId : null;
+  if (preselect) { $('company').value = String(preselect); $('settingsCompany').value = String(preselect); }
+}
+
+const companyName = () => ($('company').value ? $('company').selectedOptions[0].dataset.name : '');
+
+function updateSendTitle() {
+  const n = state.selected.size;
+  $('dlgTitle').textContent = 'Send ' + n + ' invoice' + (n === 1 ? '' : 's') + ' to ' + (companyName() || 'Odoo');
+}
+
+// A different company means different customers and income accounts, so both are checked again.
+function onCompanyChange() {
+  if (!$('sendDialog').open) return;
+  updateSendTitle();
+  $('partnerList').innerHTML = '';
+  if (dialogMode() === 'existing') searchPartners();
+  loadAccountPreview();
 }
 
 async function loadInvoices({ append }) {
@@ -1023,13 +1400,11 @@ let partnerRequest = 0;
 
 function openSendDialog() {
   const invoices = selectedInvoices();
-  const companyId = Number($('company').value);
-  if (!companyId || !invoices.length) return;
-  const companyName = $('company').selectedOptions[0].dataset.name;
+  if (!invoices.length) return;
   const clients = [...new Set(invoices.map((inv) => inv.client))];
   const totals = {};
   for (const inv of invoices) totals[inv.currency] = (totals[inv.currency] || 0) + inv.total;
-  $('dlgTitle').textContent = 'Send ' + invoices.length + ' invoice' + (invoices.length === 1 ? '' : 's') + ' to ' + companyName;
+  updateSendTitle();
   $('dlgSummary').textContent = Object.entries(totals).map(([cur, t]) => money(t, cur)).join(' + ') + ' · ' +
     (clients.length === 1 ? 'Karbon client: ' + clients[0] : clients.length + ' different Karbon clients');
   $('sendForm').elements.mode.value = 'match';
@@ -1041,6 +1416,7 @@ function openSendDialog() {
   $('dlgError').textContent = '';
   updateDialog();
   $('sendDialog').showModal();
+  loadAccountPreview();
 }
 
 function updateDialog() {
@@ -1051,11 +1427,13 @@ function updateDialog() {
   const n = state.selected.size;
   const what = combineChosen() ? n + ' as 1 invoice' : String(n);
   $('dlgSend').textContent = mode === 'new' ? 'Create customer and send ' + what : 'Send ' + what;
+  updateSendButton();
 }
 
 async function searchPartners() {
   const request = ++partnerRequest;
   const list = $('partnerList');
+  if (!$('company').value) { list.innerHTML = '<div class="empty">Choose the Odoo company above first.</div>'; return; }
   list.innerHTML = '<div class="empty">Searching…</div>';
   try {
     const { partners } = await api('api/partners?companyId=' + encodeURIComponent($('company').value) + '&q=' + encodeURIComponent($('partnerSearch').value));
@@ -1083,6 +1461,9 @@ async function confirmSend(e) {
       return;
     }
   }
+  if (!companyId) { $('dlgError').textContent = 'Choose the Odoo company to post to'; return; }
+  const picked = chosenAccounts();
+  if (picked.error) { $('dlgError').textContent = picked.error; return; }
   let partner = null;
   if (mode === 'existing') {
     const picked = $('partnerList').querySelector('input[name=partner]:checked');
@@ -1098,19 +1479,19 @@ async function confirmSend(e) {
       $('dlgError').textContent = 'Could not create customer: ' + err.message;
       return;
     } finally {
-      $('dlgSend').disabled = false;
+      updateSendButton();
     }
   }
   $('sendDialog').close();
-  if (combine) sendCombined(partner);
-  else sendSelected(partner);
+  if (combine) sendCombined(partner, picked.accounts);
+  else sendSelected(partner, picked.accounts);
 }
 
-const pushRequest = (invoiceKeys, companyId, partner) =>
-  api('api/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invoiceKeys, companyId, partnerId: partner?.id ?? null }) });
+const pushRequest = (invoiceKeys, companyId, partner, accounts) =>
+  api('api/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invoiceKeys, companyId, partnerId: partner?.id ?? null, accounts: accounts || {} }) });
 
 // All selected Karbon invoices go into one Odoo invoice, so every row gets the same result.
-async function sendCombined(partner) {
+async function sendCombined(partner, accounts) {
   const companyId = Number($('company').value);
   const companyName = $('company').selectedOptions[0].dataset.name;
   const keys = selectedInvoices().map((inv) => inv.key);
@@ -1119,7 +1500,7 @@ async function sendCombined(partner) {
   setStatus('Creating one Odoo invoice for ' + keys.length + ' Karbon invoices in ' + companyName + '…', false, true);
   render();
   try {
-    const r = await pushRequest(keys, companyId, partner);
+    const r = await pushRequest(keys, companyId, partner, accounts);
     applyOdoo(r.odoo);
     for (const key of keys) { state.results.set(key, r); state.selected.delete(key); }
     setStatus('Done: ' + keys.length + ' Karbon invoices combined into one Odoo invoice in ' + companyName + (r.partnerName ? ' for ' + r.partnerName : '') + '.');
@@ -1131,7 +1512,7 @@ async function sendCombined(partner) {
   render();
 }
 
-async function sendSelected(partner) {
+async function sendSelected(partner, accounts) {
   const companyId = Number($('company').value);
   const companyName = $('company').selectedOptions[0].dataset.name;
   const keys = selectedInvoices().map((inv) => inv.key);
@@ -1144,7 +1525,7 @@ async function sendSelected(partner) {
     setStatus('Sending ' + (i + 1) + ' of ' + keys.length + ' to ' + companyName + '…', false, true);
     render();
     try {
-      const r = await pushRequest([key], companyId, partner);
+      const r = await pushRequest([key], companyId, partner, accounts);
       applyOdoo(r.odoo);
       state.results.set(key, r);
       counts[r.status === 'exists' ? 'exists' : 'created']++;
@@ -1285,6 +1666,28 @@ $('rows').addEventListener('click', (e) => {
   const view = e.target.closest('[data-view]');
   if (view) openDetail(view.dataset.view);
 });
+// User menu: Settings (accounting managers) and Sign out.
+if (CAN_CONFIGURE) $('settingsBtn').hidden = false;
+$('userInitials').textContent = $('userName').textContent.trim().split(/ +/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
+const setMenu = (open) => { $('userMenu').hidden = !open; $('userBtn').setAttribute('aria-expanded', String(open)); };
+$('userBtn').addEventListener('click', (e) => { e.stopPropagation(); setMenu($('userMenu').hidden); });
+document.addEventListener('click', (e) => { if (!e.target.closest('.user-menu')) setMenu(false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('userMenu').hidden) { setMenu(false); $('userBtn').focus(); } });
+$('settingsBtn').addEventListener('click', () => { setMenu(false); openSettings(); });
+$('settingsCompany').addEventListener('change', () => openSettings());
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-open-settings]');
+  if (btn) openSettings(JSON.parse(btn.dataset.openSettings));
+});
+$('settingsForm').addEventListener('submit', saveSettings);
+$('settingsCancel').addEventListener('click', () => $('settingsDialog').close());
+$('settingsClose').addEventListener('click', () => $('settingsDialog').close());
+$('settingsBody').addEventListener('change', updateSettingsCount);
+$('settingsBody').addEventListener('input', (e) => {
+  if (e.target.id !== 'settingsFilter') return;
+  const q = e.target.value.trim().toLowerCase();
+  for (const tr of document.querySelectorAll('#settingsBody tbody tr')) tr.hidden = Boolean(q) && !tr.dataset.type.includes(q);
+});
 const closeDetail = () => { detailRequest++; $('detailDialog').close(); };
 $('detailClose').addEventListener('click', closeDetail);
 $('detailClose2').addEventListener('click', closeDetail);
@@ -1305,7 +1708,7 @@ $('diffOnly').addEventListener('change', render);
 $('clearFilters').addEventListener('click', clearFilters);
 $('export').addEventListener('click', exportExcel);
 $('matchInfo').addEventListener('click', (e) => { if (e.target.id === 'loadAll') loadAll(); });
-$('company').addEventListener('change', render);
+$('company').addEventListener('change', onCompanyChange);
 $('send').addEventListener('click', openSendDialog);
 $('sendForm').addEventListener('change', (e) => { if (e.target.name === 'mode' || e.target.name === 'split') updateDialog(); });
 $('sendForm').addEventListener('submit', confirmSend);
@@ -1313,7 +1716,8 @@ $('dlgCancel').addEventListener('click', () => $('sendDialog').close());
 $('partnerSearch').addEventListener('input', () => { clearTimeout(partnerTimer); partnerTimer = setTimeout(searchPartners, 250); });
 $('more').addEventListener('click', () => loadInvoices({ append: true }));
 $('reload').addEventListener('click', () => loadInvoices({ append: false }));
-$('logout').addEventListener('click', async () => { await fetch('api/logout', { method: 'POST' }); location.href = '/login'; });
+$('logout').addEventListener('click', async () => {
+  setMenu(false); await fetch('api/logout', { method: 'POST' }); location.href = '/login'; });
 
 document.querySelector('thead').addEventListener('click', (e) => {
   const th = e.target.closest('th[data-sort]');

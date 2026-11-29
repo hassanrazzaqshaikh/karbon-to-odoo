@@ -164,6 +164,8 @@ const latest = (values) => values.filter(Boolean).sort().at(-1) ?? false;
 // - companyId is the Odoo company picked in the UI; without it ODOO_COMPANY_ID or the user's default company is used.
 // - partnerId is the Odoo customer picked in the UI; without it the customer is matched by the Karbon client name,
 //   which for several invoices must be the same client.
+// - accountByKey maps a Karbon InvoiceKey to the income account for that invoice's lines (by its work type, see
+//   accounts.js). Invoices without one keep the journal's default income account.
 // - Several invoices are combined into one Odoo invoice: one section per Karbon invoice followed by its lines, dated
 //   with the latest invoice and due date. They must share a currency, and none may already be in Odoo.
 // log receives a line per step; the invoice picker passes one, the batch sync stays quiet.
@@ -174,6 +176,7 @@ export async function createOdooInvoice({
   config,
   companyId: requestedCompanyId,
   partnerId: requestedPartnerId,
+  accountByKey = {},
   dryRun = false,
   log = () => {},
 }) {
@@ -213,7 +216,7 @@ export async function createOdooInvoice({
   const precision = await odoo.precision();
   const lines = fulls.flatMap((full) => [
     ...(combined ? [{ display_type: 'line_section', name: `${full.InvoiceNumber} · ${toDate(full.InvoiceDate)}` }] : []),
-    ...mapLines(full, config.odoo, precision),
+    ...mapLines(full, config.odoo, precision).map((line) => (accountByKey[full.InvoiceKey] ? { ...line, account_id: accountByKey[full.InvoiceKey] } : line)),
   ]);
   const journalId = await journalFor(odoo, config.odoo.journalId, companyId, { log });
   log(`Mapped ${lines.length} line(s) for ${ref}: ${lines.filter((line) => !line.display_type).map((line) => `${line.quantity} x ${line.price_unit}`).join(', ')}`);
