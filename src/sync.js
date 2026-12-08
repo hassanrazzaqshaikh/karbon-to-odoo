@@ -164,8 +164,10 @@ const latest = (values) => values.filter(Boolean).sort().at(-1) ?? false;
 // - companyId is the Odoo company picked in the UI; without it ODOO_COMPANY_ID or the user's default company is used.
 // - partnerId is the Odoo customer picked in the UI; without it the customer is matched by the Karbon client name,
 //   which for several invoices must be the same client.
-// - accountByKey maps a Karbon InvoiceKey to the income account for that invoice's lines (by its work type, see
-//   accounts.js). Invoices without one keep the journal's default income account.
+// - accountsByKey maps a Karbon InvoiceKey to the income account of each of its lines, in line order (by task type,
+//   see accounts.js). A line without one keeps the journal's default income account.
+// - analyticByKey maps a Karbon InvoiceKey to the Odoo analytic account for all of its lines (by the client's Karbon
+//   Portfolio, see accounts.js). Invoices without one get no analytic distribution.
 // - Several invoices are combined into one Odoo invoice: one section per Karbon invoice followed by its lines, dated
 //   with the latest invoice and due date. They must share a currency, and none may already be in Odoo.
 // log receives a line per step; the invoice picker passes one, the batch sync stays quiet.
@@ -176,7 +178,8 @@ export async function createOdooInvoice({
   config,
   companyId: requestedCompanyId,
   partnerId: requestedPartnerId,
-  accountByKey = {},
+  accountsByKey = {},
+  analyticByKey = {},
   dryRun = false,
   log = () => {},
 }) {
@@ -216,10 +219,14 @@ export async function createOdooInvoice({
   const precision = await odoo.precision();
   const lines = fulls.flatMap((full) => [
     ...(combined ? [{ display_type: 'line_section', name: `${full.InvoiceNumber} · ${toDate(full.InvoiceDate)}` }] : []),
-    ...mapLines(full, config.odoo, precision).map((line) => (accountByKey[full.InvoiceKey] ? { ...line, account_id: accountByKey[full.InvoiceKey] } : line)),
+    ...mapLines(full, config.odoo, precision).map((line, i) => ({
+      ...line,
+      ...(accountsByKey[full.InvoiceKey]?.[i] ? { account_id: accountsByKey[full.InvoiceKey][i] } : {}),
+      ...(analyticByKey[full.InvoiceKey] ? { analytic_distribution: { [String(analyticByKey[full.InvoiceKey])]: 100 } } : {}),
+    })),
   ]);
   const journalId = await journalFor(odoo, config.odoo.journalId, companyId, { log });
-  log(`Mapped ${lines.length} line(s) for ${ref}: ${lines.filter((line) => !line.display_type).map((line) => `${line.quantity} x ${line.price_unit}`).join(', ')}`);
+  log(`Mapped ${lines.length} line(s) for ${ref}: ${lines.filter((line) => !line.display_type).map((line) => `${line.quantity} x ${line.price_unit}${line.account_id ? ` -> GL ${line.account_id}` : ' -> default GL'}${line.analytic_distribution ? ` / analytic ${Object.keys(line.analytic_distribution)[0]}` : ''}`).join(', ')}`);
 
   const values = {
     move_type: 'out_invoice',

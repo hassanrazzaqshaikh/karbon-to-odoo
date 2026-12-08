@@ -33,14 +33,24 @@ export class KarbonClient {
       if (!res.ok) {
         const err = new Error(`Karbon ${res.status} ${res.statusText} on ${method} ${url}: ${text}`);
         err.status = res.status;
+        err.retryAfter = Number(res.headers.get('retry-after')) || 0;
         throw err;
       }
       return { status: res.status, body: text ? JSON.parse(text) : null, size: text.length };
     });
   }
 
-  get(pathOrUrl) {
-    return this.request('GET', pathOrUrl);
+  // GETs are retried up to 3 times when Karbon rate-limits (429), waiting as long as Retry-After asks (else 1s, 2s, 4s).
+  async get(pathOrUrl) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.request('GET', pathOrUrl);
+      } catch (err) {
+        if (err.status !== 429 || attempt >= 3) throw err;
+        const wait = err.retryAfter > 0 ? Math.min(err.retryAfter, 30) * 1000 : 1000 * 2 ** attempt;
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
   }
 
   async getAll(path) {
@@ -101,13 +111,36 @@ export class KarbonClient {
     return this.get(`/CustomFieldValues/${encodeURIComponent(entityKey)}`);
   }
 
-  // Names of all work types set up in Karbon (Settings > Work types), cached for a few minutes.
-  async listWorkTypes() {
-    if (!this.workTypesCache || Date.now() - this.workTypesCache.at > 5 * 60 * 1000) {
-      const settings = await this.get('/TenantSettings');
-      this.workTypesCache = { at: Date.now(), names: (settings.WorkTypes ?? []).map((w) => w.Name).filter(Boolean).sort((a, b) => a.localeCompare(b)) };
+  // The options of a list custom field (e.g. Portfolio), as set up in Karbon (Settings > Custom fields), cached 10 minutes.
+  async listCustomFieldOptions(name) {
+    if (!this.customFieldsCache || Date.now() - this.customFieldsCache.at > 10 * 60 * 1000) {
+      const page = await this.get('/CustomFields');
+      this.customFieldsCache = { at: Date.now(), fields: page.value ?? [] };
     }
-    return this.workTypesCache.names;
+    const field = this.customFieldsCache.fields.find((f) => f.Name === name);
+    return field ? [...(field.ListOptions ?? [])] : null;
+  }
+
+  // Every timesheet time entry logged against one work item (with its Date, Description, task type and role).
+  listWorkItemTimeEntries(workItemKey) {
+    return this.getAll(`/IndividualTimeEntries?$filter=${encodeURIComponent(`WorkItemKey eq '${workItemKey.replace(/'/g, "''")}'`)}`);
+  }
+
+  // Every timesheet time entry logged for one client (on its work items or straight on the client).
+  listClientTimeEntries(clientKey) {
+    return this.getAll(`/IndividualTimeEntries?$filter=${encodeURIComponent(`ClientKey eq '${clientKey.replace(/'/g, "''")}'`)}`);
+  }
+
+  // Task types used on recent time entries. Karbon's API has no list of task types, so they're read from the newest
+  // 800 timesheets (about two months of time), 8 pages in parallel, cached for 30 minutes.
+  async listTaskTypes() {
+    if (!this.taskTypesCache || Date.now() - this.taskTypesCache.at > 30 * 60 * 1000) {
+      const pages = await Promise.all([0, 100, 200, 300, 400, 500, 600, 700].map((skip) =>
+        this.get(`/Timesheets?$expand=TimeEntries&$orderby=${encodeURIComponent('StartDate desc')}&$top=100&$skip=${skip}`)));
+      const names = new Set(pages.flatMap((page) => (page.value ?? []).flatMap((sheet) => (sheet.TimeEntries ?? []).map((e) => e.TaskTypeName))).filter(Boolean));
+      this.taskTypesCache = { at: Date.now(), names: [...names].sort((x, y) => x.localeCompare(y)) };
+    }
+    return this.taskTypesCache.names;
   }
 
   // Everything Karbon has on one invoice: lines, payments, and the work items, services and expenses behind it

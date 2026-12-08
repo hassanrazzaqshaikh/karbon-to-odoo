@@ -5,7 +5,7 @@ import { loadConfig } from './config.js';
 import { KarbonClient } from './karbon.js';
 import { OdooClient } from './odoo.js';
 import { createOdooInvoice, findExisting, invoiceRef } from './sync.js';
-import { canConfigure, companyMapping, defaultIncomeAccount, incomeAccounts, readAccountMap, suggestAccounts, writeCompanyAccountMap } from './accounts.js';
+import { analyticAccounts, canConfigure, lineTimeEntries, companyMapping, defaultIncomeAccount, incomeAccounts, readAccountMap, readPortfolioMap, suggestAccounts, writeCompanyAccountMap, writeCompanyPortfolioMap } from './accounts.js';
 import { APP_NAME, BRAND_CSS, BRAND_HEAD, LOGO_SVG, TAGLINE } from './brand.js';
 import { send, versionLabel } from './http.js';
 
@@ -199,7 +199,7 @@ export async function handleCompanies(req, res) {
   });
 }
 
-// Company is a Karbon custom field on the client (contact or organization). Karbon only returns them
+// Company and Portfolio are Karbon custom fields on the client (contact or organization). Karbon only returns them
 // one client at a time, so each client is fetched once, 8 in parallel, and kept for 15 minutes.
 const CLIENT_FIELDS_TTL = 15 * 60 * 1000;
 const clientFieldsCache = new Map();
@@ -215,7 +215,7 @@ async function clientFields(karbon, keys, { refresh = false } = {}) {
           const v = CustomFieldValues.find((f) => f.Name === name)?.Value;
           return (Array.isArray(v) ? v.join(', ') : v) || '';
         };
-        clientFieldsCache.set(key, { at: Date.now(), company: value('Company') });
+        clientFieldsCache.set(key, { at: Date.now(), company: value('Company'), portfolio: value('Portfolio') });
       } catch (err) {
         console.error(`[app client-fields] ${key}: ${err.message}`);
       }
@@ -223,11 +223,11 @@ async function clientFields(karbon, keys, { refresh = false } = {}) {
   }
   return Object.fromEntries(keys.map((key) => {
     const hit = clientFieldsCache.get(key);
-    return [key, hit ? { company: hit.company } : null];
+    return [key, hit ? { company: hit.company, portfolio: hit.portfolio } : null];
   }));
 }
 
-// POST /api/client-fields { clientKeys, refresh? } -> { fields: { clientKey: { company } | null } }
+// POST /api/client-fields { clientKeys, refresh? } -> { fields: { clientKey: { company, portfolio } | null } }
 export async function handleClientFields(req, res) {
   if (!authorized(req, res)) return;
   if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
@@ -296,6 +296,52 @@ export async function handleInvoices(req, res) {
   });
 }
 
+// The date of the timesheet entry behind each invoice line (YYYY-MM-DD or null), in line order. Karbon's invoice
+// doesn't link a line to its timesheet entry (its time entry keys are not IndividualTimeEntry keys), so each line is
+// matched by description to a timesheet entry of the invoice's work items, or for lines still unmatched, to one the
+// client logged without a work item. Descriptions are compared without case, extra spaces or a leading "MM/DD -"; a
+// line from an entry with no description reads "Role - Task type". A line equal to the entry's text matches best; a
+// line that contains it (people add the date or their initials on the invoice) is next. Among equal matches, the entry
+// with the task type and role of the line's invoice time entry (see lineTimeEntries) wins, then billed entries dated
+// on or before the invoice date, newest first. Each entry is used once. A line with no match gets no date.
+export async function lineDates(karbon, inv) {
+  const matches = lineTimeEntries(inv);
+  const lines = inv.LineItems ?? [];
+  const norm = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/^\d{1,2}\/\d{1,2}(\/\d{2,4})?\s*-\s*/, '');
+  const text = (e) => norm(e.Description) || norm(`${e.RoleName} - ${e.TaskTypeName}`);
+  const invoiceDate = (inv.InvoiceDate ?? '').slice(0, 10) || '9999-12-31';
+  const used = new Set();
+  const dates = lines.map(() => null);
+  const assign = (entries) => lines.forEach((line, i) => {
+    const description = norm(line.Description);
+    if (dates[i] || !description) return;
+    const own = matches[i]?.entry;
+    const fit = (e) => {
+      const t = text(e);
+      return t === description ? 0 : t.length >= 12 && description.includes(t) ? 1 : -1;
+    };
+    const score = (e) => [
+      fit(e),
+      own && e.TaskTypeName === own.TaskTypeName && e.RoleName === own.RoleName ? 0 : 1,
+      e.BilledStatus === 'Billed' ? 0 : 1,
+      (e.Date ?? '').slice(0, 10) <= invoiceDate ? 0 : 1,
+    ];
+    const pick = entries
+      .filter((e) => !used.has(e.IndividualTimeEntryKey) && fit(e) >= 0)
+      .map((e) => [score(e), e])
+      .sort(([sa, a], [sb, b]) => sa[0] - sb[0] || sa[1] - sb[1] || sa[2] - sb[2] || sa[3] - sb[3] || String(b.Date).localeCompare(String(a.Date)))[0]?.[1];
+    if (!pick) return;
+    used.add(pick.IndividualTimeEntryKey);
+    dates[i] = pick.Date?.slice(0, 10) ?? null;
+  });
+  const workKeys = [...new Set((inv.Data ?? []).filter((d) => d.Work?.TimeEntries?.length).map((d) => d.EntityKey))];
+  assign((await Promise.all(workKeys.map((key) => karbon.listWorkItemTimeEntries(key)))).flat());
+  if (inv.Client?.ClientKey && lines.some((line, i) => !dates[i] && norm(line.Description))) {
+    assign((await karbon.listClientTimeEntries(inv.Client.ClientKey)).filter((e) => !e.WorkItemKey));
+  }
+  return dates;
+}
+
 // GET /api/invoice?key=KEY -> one Karbon invoice in full (lines, work items with time entries, services, expenses,
 // payments) plus the Odoo invoice it was sent to, for the details window.
 export async function handleInvoiceDetail(req, res) {
@@ -307,17 +353,22 @@ export async function handleInvoiceDetail(req, res) {
     if (!/^[A-Za-z0-9_-]{4,64}$/.test(key)) throw badRequest('A valid invoice key is required');
     const { karbon, odoo } = clients();
     const inv = await karbon.getInvoiceDetails(key);
-    // Work types with no income account mapped for the company chosen in the header, so the window can warn.
-    let unmappedWorkTypes = [];
+    // Task types with no income account mapped for the company chosen in the header, so the window can warn.
+    let unmappedTaskTypes = [];
     const companyId = positiveInt(params.get('companyId'));
     if (companyId) {
       try {
         const { list } = await userCompanies(odoo, user);
-        if (list.some((c) => c.id === companyId)) unmappedWorkTypes = suggestAccounts([inv], (await companyMapping(odoo, companyId)).mapping)[0].unmapped;
+        if (list.some((c) => c.id === companyId)) unmappedTaskTypes = suggestAccounts([inv], (await companyMapping(odoo, companyId)).mapping)[0].unmapped;
       } catch (err) {
         console.error(`[app invoice] mapping check failed: ${err.message}`);
       }
     }
+    // The timesheet dates are extra: if Karbon fails to give them, the details still show, without dates.
+    const dates = await lineDates(karbon, inv).catch((err) => {
+      console.error(`[app invoice] line dates for ${key} failed: ${err.message}`);
+      return [];
+    });
     let odooDetails = null;
     let odooError = null;
     try {
@@ -351,7 +402,8 @@ export async function handleInvoiceDetail(req, res) {
           }
         : null,
       taxes: (inv.TaxLineItems ?? []).map((t) => ({ name: t.TaxName, amount: money(t.TaxValue) })),
-      lines: (inv.LineItems ?? []).map((l) => ({
+      lines: (inv.LineItems ?? []).map((l, i) => ({
+        date: dates[i] ?? null,
         description: l.Description ?? '',
         quantity: money(l.Quantity),
         unitPrice: money(l.UnitPrice),
@@ -375,7 +427,7 @@ export async function handleInvoiceDetail(req, res) {
       payments: (inv.Payments ?? []).map((p) => ({ reference: p.PaymentReference ?? null, type: p.PaymentType ?? null, date: p.PaymentDate?.slice(0, 10) ?? null, amount: money(p.Amount) })),
       odoo: odooDetails,
       odooError,
-      unmappedWorkTypes,
+      unmappedTaskTypes,
     };
   });
 }
@@ -428,27 +480,38 @@ export async function handlePartners(req, res) {
   });
 }
 
-// The income account for each invoice. Every work type must be mapped (Settings); an invoice whose work types map to
-// different accounts uses the one chosen in the Send window (accounts = { invoiceKey: accountId }). Only an invoice
-// with no work type at all keeps the journal's default account.
-async function resolveAccounts(odoo, companyId, invoices, chosen) {
-  const { mapping, allowed } = await companyMapping(odoo, companyId);
+// The income account of each invoice line, from its task type (Settings): { invoiceKey: [accountId | null per line] }.
+// Every task type on the invoice must be mapped; a line with no task type keeps the journal's default account.
+// The accounts are not chosen by the user: the Send window only shows them.
+async function resolveAccounts(odoo, companyId, invoices) {
+  const { mapping } = await companyMapping(odoo, companyId);
   const result = {};
   for (const suggestion of suggestAccounts(invoices, mapping)) {
     if (suggestion.unmapped.length) {
-      throw badRequest(`${suggestion.number}: no income account is mapped for ${suggestion.unmapped.join(', ')}. An accounting manager can map it in Settings.`);
+      throw badRequest(`${suggestion.number}: no income account is mapped for task type ${suggestion.unmapped.join(', ')}. An accounting manager can map it in GL Mapping.`);
     }
-    const picked = chosen && typeof chosen === 'object' && Object.hasOwn(chosen, suggestion.key) ? chosen[suggestion.key] : undefined;
-    let accountId = suggestion.accountId;
-    if (picked !== undefined && picked !== null && picked !== 0) {
-      accountId = positiveInt(picked);
-      if (!allowed.has(accountId)) throw badRequest(`That income account can't be used for ${suggestion.number} in this company`);
-    } else if (suggestion.needsChoice) {
-      throw badRequest(`${suggestion.number} mixes work types (${suggestion.workTypes.join(', ')}): choose its income account in the Send window`);
-    }
-    if (accountId) result[suggestion.key] = accountId;
+    result[suggestion.key] = suggestion.lineAccounts;
   }
   return result;
+}
+
+// The analytic account of each invoice, from its Karbon client's Portfolio and the company's Portfolio Mapping:
+// [{ key, number, portfolio, accountId, account }]. accountId is null when the client has no Portfolio, or its Portfolio
+// isn't mapped (or is mapped to an account the company can no longer use); such invoices are sent without one.
+async function resolveAnalytics(karbon, odoo, companyId, invoices) {
+  const clientKeys = [...new Set(invoices.map((inv) => inv.Client?.ClientKey).filter(Boolean))];
+  const [fields, map, accounts] = await Promise.all([clientFields(karbon, clientKeys), readPortfolioMap(odoo), analyticAccounts(odoo, companyId)]);
+  // A client Karbon couldn't be read for would silently lose its analytic account, so that stops the send instead.
+  const failed = clientKeys.filter((key) => !fields[key]);
+  if (failed.length) throw Object.assign(new Error(`Could not read the Portfolio of ${failed.length} client(s) from Karbon. Try again.`), { status: 502 });
+  const mapping = map[String(companyId)] ?? {};
+  const label = new Map(accounts.map((a) => [a.id, a.label]));
+  return invoices.map((inv) => {
+    const portfolio = fields[inv.Client?.ClientKey]?.portfolio || null;
+    const id = portfolio ? mapping[portfolio] : null;
+    const accountId = id && label.has(id) ? id : null;
+    return { key: inv.InvoiceKey, number: inv.InvoiceNumber, portfolio, accountId, account: accountId ? label.get(accountId) : null };
+  });
 }
 
 // POST /api/posting-preview { invoiceKeys, companyId } -> the income account each invoice would post to, for the Send window.
@@ -467,22 +530,28 @@ export async function handlePostingPreview(req, res) {
     const companyId = await allowedCompany(odoo, user, body.companyId);
     const invoices = [];
     for (let i = 0; i < keys.length; i += 5) invoices.push(...(await Promise.all(keys.slice(i, i + 5).map((k) => karbon.getInvoiceDetails(k)))));
-    const [{ mapping, accounts }, defaultAccount] = await Promise.all([
+    const [{ mapping, accounts }, defaultAccount, analytics] = await Promise.all([
       companyMapping(odoo, companyId),
       defaultIncomeAccount(odoo, companyId, config.odoo.journalId),
+      resolveAnalytics(karbon, odoo, companyId, invoices),
     ]);
-    const rows = suggestAccounts(invoices, mapping);
+    const label = new Map(accounts.map((a) => [a.id, a.label]));
+    const rows = suggestAccounts(invoices, mapping).map(({ lineAccounts, ...row }) => ({
+      ...row,
+      groups: row.groups.map((g) => ({ ...g, account: g.accountId ? label.get(g.accountId) : null })),
+    }));
     return {
-      accounts,
       defaultAccount,
-      unmappedWorkTypes: [...new Set(rows.flatMap((row) => row.unmapped))].sort(),
+      unmappedTaskTypes: [...new Set(rows.flatMap((row) => row.unmapped))].sort(),
       invoices: rows,
+      analytics,
+      unmappedPortfolios: [...new Set(analytics.filter((a) => a.portfolio && !a.accountId).map((a) => a.portfolio))].sort(),
     };
   });
 }
 
-// GET  /api/settings?companyId=N -> Karbon work types, the company's income accounts and the current mapping.
-// POST /api/settings { companyId, mapping: { workType: accountId } } -> saves that company's mapping.
+// GET  /api/settings?companyId=N -> Karbon task types, the company's income accounts and the current mapping.
+// POST /api/settings { companyId, mapping: { taskType: accountId } } -> saves that company's mapping.
 // Only Odoo accounting managers and administrators, checked on every call.
 export async function handleSettings(req, res) {
   const user = authorized(req, res);
@@ -493,13 +562,16 @@ export async function handleSettings(req, res) {
     if (!(await canConfigure(odoo, user.uid))) throw Object.assign(new Error('Only Odoo accounting managers can change these settings'), { status: 403 });
     if (req.method === 'GET') {
       const companyId = await allowedCompany(odoo, user, new URL(req.url, 'http://x').searchParams.get('companyId'));
-      const [workTypes, accounts, defaultAccount, map] = await Promise.all([
-        karbon.listWorkTypes(),
+      const [recent, accounts, defaultAccount, map] = await Promise.all([
+        karbon.listTaskTypes(),
         incomeAccounts(odoo, companyId),
         defaultIncomeAccount(odoo, companyId, config.odoo.journalId),
         readAccountMap(odoo),
       ]);
-      return { companyId, workTypes, accounts, defaultAccount, mapping: map[String(companyId)] ?? {} };
+      const mapping = map[String(companyId)] ?? {};
+      // Task types already mapped stay listed even when no recent time entry used them.
+      const taskTypes = [...new Set([...recent, ...Object.keys(mapping)])].sort((a, b) => a.localeCompare(b));
+      return { companyId, taskTypes, accounts, defaultAccount, mapping };
     }
     const body = await readJson(req).catch((err) => {
       throw badRequest(err.message);
@@ -507,14 +579,51 @@ export async function handleSettings(req, res) {
     const companyId = await allowedCompany(odoo, user, body.companyId);
     const allowed = new Set((await incomeAccounts(odoo, companyId)).map((a) => a.id));
     const mapping = {};
-    for (const [workType, accountId] of Object.entries(body.mapping && typeof body.mapping === 'object' ? body.mapping : {})) {
+    for (const [taskType, accountId] of Object.entries(body.mapping && typeof body.mapping === 'object' ? body.mapping : {})) {
       if (accountId === null || accountId === 0 || accountId === '') continue;
       const id = positiveInt(accountId);
-      if (!allowed.has(id)) throw badRequest(`The account chosen for "${workType}" can't be used in this company`);
-      mapping[String(workType).slice(0, 200)] = id;
+      if (!allowed.has(id)) throw badRequest(`The account chosen for "${taskType}" can't be used in this company`);
+      mapping[String(taskType).slice(0, 200)] = id;
     }
     await writeCompanyAccountMap(odoo, companyId, mapping);
     console.log(`[app settings] ${user.login} saved ${Object.keys(mapping).length} income account mapping(s) for company ${companyId}`);
+    return { ok: true, saved: Object.keys(mapping).length };
+  });
+}
+
+// GET  /api/portfolio-settings?companyId=N -> Karbon Portfolio options, the company's analytic accounts and the mapping.
+// POST /api/portfolio-settings { companyId, mapping: { portfolio: analyticAccountId } } -> saves that company's mapping.
+// Only Odoo accounting managers and administrators, checked on every call.
+export async function handlePortfolioSettings(req, res) {
+  const user = authorized(req, res);
+  if (!user) return;
+  if (!['GET', 'POST'].includes(req.method)) return send(res, 405, { error: 'Method not allowed' });
+  await respond(res, 'portfolio-settings', async () => {
+    const { karbon, odoo } = clients();
+    if (!(await canConfigure(odoo, user.uid))) throw Object.assign(new Error('Only Odoo accounting managers can change these settings'), { status: 403 });
+    if (req.method === 'GET') {
+      const companyId = await allowedCompany(odoo, user, new URL(req.url, 'http://x').searchParams.get('companyId'));
+      const [options, accounts, map] = await Promise.all([karbon.listCustomFieldOptions('Portfolio'), analyticAccounts(odoo, companyId), readPortfolioMap(odoo)]);
+      if (!options) throw badRequest('Karbon has no custom field named "Portfolio"');
+      const mapping = map[String(companyId)] ?? {};
+      // Portfolios already mapped stay listed even if the option was later removed in Karbon.
+      const portfolios = [...new Set([...options, ...Object.keys(mapping)])].sort((a, b) => a.localeCompare(b));
+      return { companyId, portfolios, accounts, mapping };
+    }
+    const body = await readJson(req).catch((err) => {
+      throw badRequest(err.message);
+    });
+    const companyId = await allowedCompany(odoo, user, body.companyId);
+    const allowed = new Set((await analyticAccounts(odoo, companyId)).map((a) => a.id));
+    const mapping = {};
+    for (const [portfolio, accountId] of Object.entries(body.mapping && typeof body.mapping === 'object' ? body.mapping : {})) {
+      if (accountId === null || accountId === 0 || accountId === '') continue;
+      const id = positiveInt(accountId);
+      if (!allowed.has(id)) throw badRequest(`The analytic account chosen for "${portfolio}" can't be used in this company`);
+      mapping[String(portfolio).slice(0, 200)] = id;
+    }
+    await writeCompanyPortfolioMap(odoo, companyId, mapping);
+    console.log(`[app portfolio-settings] ${user.login} saved ${Object.keys(mapping).length} portfolio mapping(s) for company ${companyId}`);
     return { ok: true, saved: Object.keys(mapping).length };
   });
 }
@@ -557,8 +666,10 @@ export async function handlePush(req, res) {
       }
       invoices.push(invoice);
     }
-    const accountByKey = await resolveAccounts(odoo, companyId, invoices, body.accounts);
-    const result = await createOdooInvoice({ invoices, karbon, odoo, config, companyId, partnerId, accountByKey, log });
+    const [accountsByKey, analytics] = await Promise.all([resolveAccounts(odoo, companyId, invoices), resolveAnalytics(karbon, odoo, companyId, invoices)]);
+    const analyticByKey = Object.fromEntries(analytics.filter((a) => a.accountId).map((a) => [a.key, a.accountId]));
+    for (const a of analytics) log(a.accountId ? `${a.number}: portfolio "${a.portfolio}" -> analytic account ${a.account}` : `${a.number}: no analytic account (${a.portfolio ? `portfolio "${a.portfolio}" not mapped` : 'client has no portfolio'})`);
+    const result = await createOdooInvoice({ invoices, karbon, odoo, config, companyId, partnerId, accountsByKey, analyticByKey, log });
     // Fresh Odoo details for every invoice sent, so the rows show the Odoo invoice, client and amount straight away.
     const existing = await findExisting(odoo, invoices);
     const odooByKey = Object.fromEntries(invoices.map((invoice) => [invoice.InvoiceKey, odooInfo(existing.get(invoiceRef(invoice)))]));
@@ -629,11 +740,12 @@ ${BRAND_HEAD}
   .table-wrap.reloading { opacity: 0.45; pointer-events: none; transition: opacity 0.15s; }
   #more:not([hidden]) { display: inline-flex; align-items: center; gap: 8px; }
   .status.error { color: var(--bad); }
-  .table-wrap { overflow-x: auto; margin: 20px 0 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+  /* The table scrolls inside its own box, sized to the screen under the sticky header, so its column headers stay frozen. */
+  .table-wrap { overflow: auto; max-height: calc(100vh - var(--header-h, 0px) - 36px); min-height: 240px; margin: 20px 0 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
   table { width: 100%; border-collapse: collapse; }
   tbody tr:last-child td { border-bottom: 0; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-  th { position: sticky; top: 0; background: var(--panel); font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  th { position: sticky; top: 0; z-index: 1; background: var(--panel); box-shadow: inset 0 -1px 0 var(--line); font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
   th .sort { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; border-radius: 4px; }
   th .sort:hover { color: var(--fg); }
   th .sort:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
@@ -749,6 +861,7 @@ ${BRAND_HEAD}
   .odoo-box.diff { background: var(--diff); box-shadow: inset 4px 0 0 var(--warn); }
   table.mini { width: 100%; border-collapse: collapse; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
   table.mini th { position: static; }
+  table.mini td.nowrap { white-space: nowrap; }
   table.mini td, table.mini th { padding: 7px 10px; white-space: normal; }
   table.mini tfoot td { font-weight: 500; background: var(--panel); }
   .work-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
@@ -776,7 +889,8 @@ ${BRAND_HEAD}
           <span class="avatar" id="userInitials" aria-hidden="true"></span><span class="name" id="userName">__USER__</span><span class="caret" aria-hidden="true">▾</span>
         </button>
         <div id="userMenu" class="menu" role="menu" hidden>
-          <button id="settingsBtn" type="button" role="menuitem" hidden>Settings</button>
+          <button id="settingsBtn" type="button" role="menuitem" hidden>GL Mapping</button>
+          <button id="portfolioBtn" type="button" role="menuitem" hidden>Portfolio Mapping</button>
           <button id="logout" type="button" role="menuitem">Sign out</button>
         </div>
       </div>
@@ -832,13 +946,14 @@ ${BRAND_HEAD}
         <th data-sort="due"><button class="sort" type="button">Due</button></th>
         <th data-sort="client"><button class="sort" type="button">Client</button></th>
         <th data-sort="company"><button class="sort" type="button">Company</button></th>
+        <th data-sort="portfolio"><button class="sort" type="button">Portfolio</button></th>
         <th data-sort="karbonAmount" class="num"><button class="sort" type="button">Karbon amount</button></th>
         <th data-sort="odooAmount" class="num"><button class="sort" type="button">Odoo amount</button></th>
         <th data-sort="odooInvoice"><button class="sort" type="button">Odoo invoice</button></th>
         <th data-sort="odooClient"><button class="sort" type="button">Odoo client</button></th>
         <th class="actions"><span class="sr-only">Details</span></th>
       </tr></thead>
-      <tbody id="rows"><tr class="loading-row"><td colspan="11"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr></tbody>
+      <tbody id="rows"><tr class="loading-row"><td colspan="12"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr></tbody>
     </table>
   </div>
   <div class="more"><button id="more" hidden>Load more</button></div>
@@ -847,7 +962,7 @@ ${BRAND_HEAD}
 <dialog id="settingsDialog" class="detail" aria-labelledby="settingsTitle">
   <form id="settingsForm" method="dialog">
     <div class="dlg-head detail-head">
-      <div><h2 id="settingsTitle">Income accounts by work type</h2><p class="settings-company"><label for="settingsCompany">Odoo company</label><select id="settingsCompany"></select></p></div>
+      <div><h2 id="settingsTitle">Income accounts by task type</h2><p class="settings-company"><label for="settingsCompany">Odoo company</label><select id="settingsCompany"></select></p></div>
       <button type="button" id="settingsClose" class="icon-btn" aria-label="Close">×</button>
     </div>
     <div class="dlg-body" id="settingsBody"></div>
@@ -855,6 +970,20 @@ ${BRAND_HEAD}
       <span id="settingsError" class="error" role="alert"></span>
       <button type="button" id="settingsCancel">Cancel</button>
       <button type="submit" id="settingsSave" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="portfolioDialog" class="detail" aria-labelledby="portfolioTitle">
+  <form id="portfolioForm" method="dialog">
+    <div class="dlg-head detail-head">
+      <div><h2 id="portfolioTitle">Analytic accounts by portfolio</h2><p class="settings-company"><label for="portfolioCompany">Odoo company</label><select id="portfolioCompany"></select></p></div>
+      <button type="button" id="portfolioClose" class="icon-btn" aria-label="Close">×</button>
+    </div>
+    <div class="dlg-body" id="portfolioBody"></div>
+    <div class="dlg-foot">
+      <span id="portfolioError" class="error" role="alert"></span>
+      <button type="button" id="portfolioCancel">Cancel</button>
+      <button type="submit" id="portfolioSave" class="primary">Save</button>
     </div>
   </form>
 </dialog>
@@ -901,7 +1030,13 @@ ${BRAND_HEAD}
       </div>
       <div class="group">
         <strong>Income account</strong>
+        <small class="muted">Set by each line's Karbon task type (GL Mapping).</small>
         <div id="accountList" class="account-list"></div>
+      </div>
+      <div class="group">
+        <strong>Analytic account</strong>
+        <small class="muted">Set by the Karbon client's Portfolio (Portfolio Mapping), on every line of the invoice.</small>
+        <div id="analyticList" class="account-list"></div>
       </div>
     </div>
     <div class="dlg-foot">
@@ -918,6 +1053,9 @@ const state = { invoices: [], selected: new Set(), results: new Map(), skip: 0, 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const money = (n, cur) => { try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: cur || 'USD' }).format(n); } catch { return (cur + ' ' + n).trim(); } };
 const odooLink = (id, text) => state.odooUrl ? '<a href="' + esc(state.odooUrl) + '/web#id=' + id + '&model=account.move&view_type=form" target="_blank" rel="noopener">' + esc(text) + '</a>' : esc(text);
+
+// Keeps --header-h equal to the sticky header's height (it grows when the filters wrap or a status line shows).
+new ResizeObserver(([entry]) => document.documentElement.style.setProperty('--header-h', entry.target.offsetHeight + 'px')).observe(document.querySelector('header'));
 
 async function api(path, options) {
   const res = await fetch(path, options);
@@ -951,14 +1089,14 @@ function filters() {
 }
 const filtersActive = (f) => Boolean(f.q || f.dateFrom || f.dateTo || f.dueFrom || f.dueTo || f.amountMin != null || f.amountMax != null || f.diffOnly);
 
-// Company (a Karbon custom field on the client). Fetched in the background after the list loads, only
+// Company and Portfolio (Karbon custom fields on the client). Fetched in the background after the list loads, only
 // for clients not fetched yet; refresh re-reads them (Reload), so edits made in Karbon show up.
 const clientFieldOf = (inv, field) => state.clientFields.get(inv.clientKey)?.[field] ?? '';
 
 function clientFieldCell(inv, field) {
   if (!inv.clientKey) return '';
   const entry = state.clientFields.get(inv.clientKey);
-  if (entry === undefined || entry === 'loading') return '<span class="spinner cf-spinner" role="status" aria-label="Loading company from Karbon" title="Loading from Karbon"></span>';
+  if (entry === undefined || entry === 'loading') return '<span class="spinner cf-spinner" role="status" aria-label="Loading from Karbon" title="Loading from Karbon"></span>';
   return esc(entry ? entry[field] : '');
 }
 
@@ -968,18 +1106,23 @@ async function loadClientFields({ refresh = false } = {}) {
   const keys = [...new Set(state.invoices.map((inv) => inv.clientKey).filter(Boolean))].filter((k) => refresh || !state.clientFields.has(k));
   for (const key of keys) state.clientFields.set(key, 'loading');
   render();
-  for (let i = 0; i < keys.length; i += 50) {
-    const batch = keys.slice(i, i + 50);
-    try {
-      const { fields } = await api('api/client-fields', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientKeys: batch, refresh }) });
-      for (const key of batch) state.clientFields.set(key, fields[key] || null);
-    } catch (err) {
-      for (const key of batch) state.clientFields.set(key, null);
-      console.error('Could not load Company: ' + err.message);
+  // Every loaded client at once: small batches, 4 requests in flight (the server makes 8 Karbon calls per request).
+  const batches = [];
+  for (let i = 0; i < keys.length; i += 25) batches.push(keys.slice(i, i + 25));
+  const worker = async () => {
+    for (let batch; (batch = batches.shift());) {
+      try {
+        const { fields } = await api('api/client-fields', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientKeys: batch, refresh }) });
+        for (const key of batch) state.clientFields.set(key, fields[key] || null);
+      } catch (err) {
+        for (const key of batch) state.clientFields.set(key, null);
+        console.error('Could not load Company/Portfolio: ' + err.message);
+      }
+      if (run !== clientFieldsRun) return;
+      render();
     }
-    if (run !== clientFieldsRun) return;
-    render();
-  }
+  };
+  await Promise.all(Array.from({ length: 4 }, worker));
 }
 
 // What each sortable column sorts by. Missing values (e.g. no Odoo invoice yet) always go last.
@@ -989,6 +1132,7 @@ const SORT_VALUES = {
   due: (inv) => inv.dueDate,
   client: (inv) => inv.client,
   company: (inv) => clientFieldOf(inv, 'company'),
+  portfolio: (inv) => clientFieldOf(inv, 'portfolio'),
   karbonAmount: (inv) => inv.total,
   odooAmount: (inv) => inv.odoo?.amount,
   odooInvoice: (inv) => (inv.odoo ? inv.odoo.name || 'Draft #' + inv.odoo.id : null),
@@ -1034,7 +1178,7 @@ function filtered() {
     // "Only amount differences" shows invoices in Odoo, so it overrides "Hide invoices already in Odoo".
     if (f.diffOnly) { if (!amountDiffers(inv)) return false; }
     else if ($('hideSent').checked && inv.odoo && !state.results.has(inv.key)) return false;
-    if (f.q && ![inv.number, inv.client, inv.odoo?.partner, clientFieldOf(inv, 'company')].some((v) => String(v || '').toLowerCase().includes(f.q))) return false;
+    if (f.q && ![inv.number, inv.client, inv.odoo?.partner, clientFieldOf(inv, 'company'), clientFieldOf(inv, 'portfolio')].some((v) => String(v || '').toLowerCase().includes(f.q))) return false;
     if (f.dateFrom && !(inv.date >= f.dateFrom)) return false;
     if (f.dateTo && !(inv.date <= f.dateTo)) return false;
     if (f.dueFrom && !(inv.dueDate >= f.dueFrom)) return false;
@@ -1117,7 +1261,7 @@ function makeSearchable(select) {
 }
 let settingsCompany = null;
 
-// Settings: which income account each Karbon work type posts to, per Odoo company. Opened from a Send window
+// Settings: which income account each Karbon task type posts to, per Odoo company. Opened from a Send window
 // warning it follows that window's company.
 async function openSettings(highlight = []) {
   if ($('sendDialog').open && $('company').value) $('settingsCompany').value = $('company').value;
@@ -1126,16 +1270,16 @@ async function openSettings(highlight = []) {
   settingsCompany = companyId;
   $('settingsError').textContent = '';
   $('settingsSave').disabled = true;
-  $('settingsBody').innerHTML = '<div class="detail-loading"><span class="spinner big"></span>Loading work types and accounts…</div>';
+  $('settingsBody').innerHTML = '<div class="detail-loading"><span class="spinner big"></span>Loading task types and accounts…</div>';
   if (!$('settingsDialog').open) $('settingsDialog').showModal();
   try {
     const d = await api('api/settings?companyId=' + companyId);
     const options = (selected) => '<option value="">Not mapped</option>' +
       d.accounts.map((a) => '<option value="' + a.id + '"' + (a.id === selected ? ' selected' : '') + '>' + esc(a.label) + '</option>').join('');
     $('settingsBody').innerHTML =
-      '<div class="settings-tools"><input id="settingsFilter" type="search" placeholder="Filter work types" aria-label="Filter work types"><span class="muted" id="settingsCount"></span></div>' +
-      '<table class="mini"><thead><tr><th>Karbon work type</th><th>Income account</th></tr></thead><tbody>' +
-      d.workTypes.map((w) => '<tr data-type="' + esc(w.toLowerCase()) + '"' + (highlight.includes(w) ? ' class="highlight"' : '') + '><td>' + esc(w) + '</td><td><select data-work-type="' + esc(w) + '" aria-label="Income account for ' + esc(w) + '">' + options(d.mapping[w] ?? null) + '</select></td></tr>').join('') +
+      '<div class="settings-tools"><input id="settingsFilter" type="search" placeholder="Filter task types" aria-label="Filter task types"><span class="muted" id="settingsCount"></span></div>' +
+      '<table class="mini"><thead><tr><th>Karbon task type</th><th>Income account</th></tr></thead><tbody>' +
+      d.taskTypes.map((w) => '<tr data-type="' + esc(w.toLowerCase()) + '"' + (highlight.includes(w) ? ' class="highlight"' : '') + '><td>' + esc(w) + '</td><td><select data-task-type="' + esc(w) + '" aria-label="Income account for ' + esc(w) + '">' + options(d.mapping[w] ?? null) + '</select></td></tr>').join('') +
       '</tbody></table>';
     document.querySelectorAll('#settingsBody select').forEach(makeSearchable);
     updateSettingsCount();
@@ -1154,13 +1298,13 @@ function updateSettingsCount() {
 async function saveSettings(e) {
   e.preventDefault();
   const mapping = {};
-  for (const sel of document.querySelectorAll('#settingsBody select')) if (sel.value) mapping[sel.dataset.workType] = Number(sel.value);
+  for (const sel of document.querySelectorAll('#settingsBody select')) if (sel.value) mapping[sel.dataset.taskType] = Number(sel.value);
   $('settingsSave').disabled = true;
   $('settingsError').textContent = '';
   try {
     const r = await api('api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ companyId: settingsCompany, mapping }) });
     $('settingsDialog').close();
-    setStatus('Saved: ' + r.saved + ' work type' + (r.saved === 1 ? '' : 's') + ' mapped to an income account.');
+    setStatus('Saved: ' + r.saved + ' task type' + (r.saved === 1 ? '' : 's') + ' mapped to an income account.');
     if ($('sendDialog').open) loadAccountPreview();
   } catch (err) {
     $('settingsError').textContent = err.message;
@@ -1169,14 +1313,68 @@ async function saveSettings(e) {
   }
 }
 
-// Warning shown wherever an invoice has work types with no income account mapped.
-function unmappedWarning(types) {
-  return '<strong>No income account is mapped for: ' + types.map(esc).join(', ') + '.</strong> ' +
-    'Invoices with ' + (types.length === 1 ? 'this work type' : 'these work types') + " can't be sent to Odoo until " + (types.length === 1 ? 'it is' : 'they are') + ' mapped. ' +
-    (CAN_CONFIGURE ? '<button type="button" class="link" data-open-settings="' + esc(JSON.stringify(types)) + '">Open Settings</button>' : 'Ask an accounting manager to map them in Settings.');
+// Portfolio Mapping: which Odoo analytic account each Karbon Portfolio (client custom field) maps to, per Odoo company.
+let portfolioCompany = null;
+
+async function openPortfolio() {
+  if ($('sendDialog').open && $('company').value) $('portfolioCompany').value = $('company').value;
+  const companyId = Number($('portfolioCompany').value);
+  if (!companyId) { setStatus('No Odoo company is available.', true); return; }
+  portfolioCompany = companyId;
+  $('portfolioError').textContent = '';
+  $('portfolioSave').disabled = true;
+  $('portfolioBody').innerHTML = '<div class="detail-loading"><span class="spinner big"></span>Loading portfolios and analytic accounts…</div>';
+  if (!$('portfolioDialog').open) $('portfolioDialog').showModal();
+  try {
+    const d = await api('api/portfolio-settings?companyId=' + companyId);
+    const options = (selected) => '<option value="">Not mapped</option>' +
+      d.accounts.map((a) => '<option value="' + a.id + '"' + (a.id === selected ? ' selected' : '') + '>' + esc(a.label) + (a.plan ? ' · ' + esc(a.plan) : '') + '</option>').join('');
+    $('portfolioBody').innerHTML =
+      '<div class="settings-tools"><span class="muted" id="portfolioCount"></span></div>' +
+      (d.accounts.length ? '' : '<p class="bad">This company has no active analytic accounts in Odoo.</p>') +
+      '<table class="mini"><thead><tr><th>Karbon portfolio</th><th>Analytic account</th></tr></thead><tbody>' +
+      d.portfolios.map((p) => '<tr><td>' + esc(p) + '</td><td><select data-portfolio="' + esc(p) + '" aria-label="Analytic account for ' + esc(p) + '">' + options(d.mapping[p] ?? null) + '</select></td></tr>').join('') +
+      '</tbody></table>';
+    document.querySelectorAll('#portfolioBody select').forEach(makeSearchable);
+    updatePortfolioCount();
+    $('portfolioSave').disabled = false;
+  } catch (err) {
+    $('portfolioBody').innerHTML = '<p class="bad">' + esc(err.message) + '</p>';
+  }
 }
 
-// Send window: the income account each selected invoice will post to, suggested from its work type.
+function updatePortfolioCount() {
+  const selects = [...document.querySelectorAll('#portfolioBody select')];
+  if ($('portfolioCount')) $('portfolioCount').textContent = selects.filter((sel) => sel.value).length + ' of ' + selects.length + ' mapped';
+}
+
+async function savePortfolio(e) {
+  e.preventDefault();
+  const mapping = {};
+  for (const sel of document.querySelectorAll('#portfolioBody select')) if (sel.value) mapping[sel.dataset.portfolio] = Number(sel.value);
+  $('portfolioSave').disabled = true;
+  $('portfolioError').textContent = '';
+  try {
+    const r = await api('api/portfolio-settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ companyId: portfolioCompany, mapping }) });
+    $('portfolioDialog').close();
+    setStatus('Saved: ' + r.saved + ' portfolio' + (r.saved === 1 ? '' : 's') + ' mapped to an analytic account.');
+    if ($('sendDialog').open) loadAccountPreview();
+  } catch (err) {
+    $('portfolioError').textContent = err.message;
+  } finally {
+    $('portfolioSave').disabled = false;
+  }
+}
+
+// Warning shown wherever an invoice has task types with no income account mapped.
+function unmappedWarning(types) {
+  return '<strong>No income account is mapped for: ' + types.map(esc).join(', ') + '.</strong> ' +
+    'Invoices with ' + (types.length === 1 ? 'this task type' : 'these task types') + " can't be sent to Odoo until " + (types.length === 1 ? 'it is' : 'they are') + ' mapped. ' +
+    (CAN_CONFIGURE ? '<button type="button" class="link" data-open-settings="' + esc(JSON.stringify(types)) + '">Open GL Mapping</button>' : 'Ask an accounting manager to map them in GL Mapping.');
+}
+
+// Send window: the income accounts each selected invoice will post to, read-only. Each line's account comes from its
+// Karbon task type (Settings); lines with no task type use the journal's default account.
 let previewRequest = 0;
 const accountState = { ready: false, blocked: false };
 
@@ -1191,44 +1389,56 @@ async function loadAccountPreview() {
   $('dlgWarning').hidden = true;
   updateSendButton();
   const box = $('accountList');
-  if (!$('company').value) { box.innerHTML = '<p class="muted">Choose the Odoo company above to check income accounts.</p>'; return; }
-  box.innerHTML = '<p class="muted"><span class="spinner"></span> Checking work types in Karbon…</p>';
+  const abox = $('analyticList');
+  if (!$('company').value) {
+    box.innerHTML = '<p class="muted">Choose the Odoo company above to check income accounts.</p>';
+    abox.innerHTML = '<p class="muted">Choose the Odoo company above to check analytic accounts.</p>';
+    return;
+  }
+  box.innerHTML = '<p class="muted"><span class="spinner"></span> Checking task types in Karbon…</p>';
+  abox.innerHTML = '<p class="muted"><span class="spinner"></span> Checking portfolios in Karbon…</p>';
   try {
     const keys = selectedInvoices().map((inv) => inv.key);
     const d = await api('api/posting-preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invoiceKeys: keys, companyId: Number($('company').value) }) });
     if (request !== previewRequest) return;
-    // "Default" is only offered for an invoice with no work type; mapped work types must use a mapped account.
-    const options = (row) => (row.needsChoice ? '<option value="choose" selected>Choose an account…</option>' : '') +
-      (row.workTypes.length ? '' : '<option value="" selected>Default' + (d.defaultAccount ? ' (' + esc(d.defaultAccount.label) + ')' : '') + '</option>') +
-      d.accounts.map((a) => '<option value="' + a.id + '"' + (a.id === row.accountId ? ' selected' : '') + '>' + esc(a.label) + '</option>').join('');
-    const cell = (row) => (row.unmapped.length
-      ? '<span class="not-mapped">Not mapped: ' + esc(row.unmapped.join(', ')) + '</span>'
-      : '<select data-account-for="' + esc(row.key) + '" data-number="' + esc(row.number) + '" aria-label="Income account for ' + esc(row.number) + '">' + options(row) + '</select>');
-    box.innerHTML = '<table class="mini"><thead><tr><th>Invoice</th><th>Work type</th><th>Income account</th></tr></thead><tbody>' +
-      d.invoices.map((row) => '<tr' + (row.needsChoice || row.unmapped.length ? ' class="needs-choice"' : '') + '><td>' + esc(row.number) + '</td><td>' + esc(row.workTypes.join(', ') || 'No work type') + '</td>' +
-        '<td>' + cell(row) + '</td></tr>').join('') +
+    const accountCell = (g) => (!g.taskType
+      ? 'Default' + (d.defaultAccount ? ' (' + esc(d.defaultAccount.label) + ')' : '')
+      : g.accountId ? esc(g.account || '#' + g.accountId) : '<span class="not-mapped">Not mapped</span>');
+    box.innerHTML = '<table class="mini"><thead><tr><th>Invoice</th><th>Task type</th><th>Income account</th><th class="num">Amount</th></tr></thead><tbody>' +
+      d.invoices.flatMap((row) => row.groups.map((g, i) =>
+        '<tr' + (g.taskType && !g.accountId ? ' class="needs-choice"' : '') + '>' +
+        (i === 0 ? '<td rowspan="' + row.groups.length + '">' + esc(row.number) + '</td>' : '') +
+        '<td>' + esc(g.taskType || 'No task type') + '</td><td>' + accountCell(g) + '</td>' +
+        '<td class="num">' + esc(money(g.amount, row.currency)) + '</td></tr>')).join('') +
       '</tbody></table>';
-    box.querySelectorAll('select').forEach(makeSearchable);
-    accountState.blocked = d.unmappedWorkTypes.length > 0;
-    if (accountState.blocked) { $('dlgWarning').innerHTML = unmappedWarning(d.unmappedWorkTypes); $('dlgWarning').hidden = false; }
+    abox.innerHTML = '<table class="mini"><thead><tr><th>Invoice</th><th>Portfolio</th><th>Analytic account</th></tr></thead><tbody>' +
+      d.analytics.map((a) => '<tr' + (a.portfolio && !a.accountId ? ' class="needs-choice"' : '') + '><td>' + esc(a.number) + '</td><td>' + esc(a.portfolio || 'No portfolio') + '</td><td>' +
+        (a.accountId ? esc(a.account) : a.portfolio ? '<span class="not-mapped">Not mapped</span> <span class="muted">(sent without one)</span>' : '<span class="muted">None</span>') + '</td></tr>').join('') +
+      '</tbody></table>' +
+      (d.unmappedPortfolios.length ? '<p class="muted">No analytic account is mapped for ' + d.unmappedPortfolios.map(esc).join(', ') + ' in this company' +
+        (CAN_CONFIGURE ? ': <button type="button" class="link" data-open-portfolio>Open Portfolio Mapping</button>' : '. Ask an accounting manager to map it in Portfolio Mapping.') + '</p>' : '');
+    accountState.blocked = d.unmappedTaskTypes.length > 0;
+    if (accountState.blocked) { $('dlgWarning').innerHTML = unmappedWarning(d.unmappedTaskTypes); $('dlgWarning').hidden = false; }
     accountState.ready = true;
     updateSendButton();
   } catch (err) {
-    if (request === previewRequest) box.innerHTML = '<p class="bad">Could not check work types: ' + esc(err.message) + '</p>';
+    if (request === previewRequest) {
+      box.innerHTML = '<p class="bad">Could not check task types: ' + esc(err.message) + '</p>';
+      abox.innerHTML = '';
+    }
   }
 }
 
-// The chosen account per invoice ({ key: accountId | null }), or an error message when something is missing.
+// Whether the invoices can be sent now; the server works out the accounts itself.
 function chosenAccounts() {
   if (!accountState.ready) return { error: 'Wait until the income accounts have loaded' };
-  if (accountState.blocked) return { error: 'Map the missing work types in Settings first' };
-  const accounts = {};
-  for (const sel of document.querySelectorAll('#accountList select')) {
-    if (sel.value === 'choose') return { error: sel.dataset.number + ' mixes work types: choose its income account' };
-    accounts[sel.dataset.accountFor] = sel.value ? Number(sel.value) : null;
-  }
-  return { accounts };
+  if (accountState.blocked) return { error: 'Map the missing task types in GL Mapping first' };
+  return { accounts: {} };
 }
+
+// YYYY-MM-DD -> DD-Mon-YY (e.g. 2026-10-15 -> 15-Oct-26), for the timesheet dates of invoice lines.
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const dmy = (iso) => { const [y, mo, d] = String(iso || '').slice(0, 10).split('-'); return y && MONTHS[Number(mo) - 1] && d ? d + '-' + MONTHS[Number(mo) - 1] + '-' + y.slice(2) : ''; };
 
 const EYE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
 let detailRequest = 0;
@@ -1257,7 +1467,7 @@ function detailHtml(d) {
   const kv = (label, value, wide) => '<div' + (wide ? ' class="wide"' : '') + '><dt>' + esc(label) + '</dt><dd>' + value + '</dd></div>';
   const chip = (label, value) => (value ? '<span class="chip"><b>' + esc(label) + '</b> ' + esc(value) + '</span>' : '');
   const c = d.client || {};
-  let html = (d.unmappedWorkTypes && d.unmappedWorkTypes.length ? '<div class="dlg-warning" role="alert">' + unmappedWarning(d.unmappedWorkTypes) + '</div>' : '') +
+  let html = (d.unmappedTaskTypes && d.unmappedTaskTypes.length ? '<div class="dlg-warning" role="alert">' + unmappedWarning(d.unmappedTaskTypes) + '</div>' : '') +
     '<h3>Invoice</h3><dl class="kv">' +
     kv('Client', '<strong>' + esc(c.name || '') + '</strong>' + (c.type ? ' <span class="muted">(' + esc(c.type) + ')</span>' : ''), true) +
     kv('Invoice date', esc(d.date || '—')) + kv('Due date', esc(d.dueDate || '—')) +
@@ -1282,12 +1492,12 @@ function detailHtml(d) {
 
   // Line items. Karbon doesn't link lines to work items, but with a single work item every line belongs to it.
   const one = d.work.length === 1 ? d.work[0] : null;
-  html += '<h3>Line items</h3><table class="mini"><thead><tr><th>Description</th>' + (one ? '<th>Work type</th><th>Fee type</th>' : '') +
+  html += '<h3>Line items</h3><table class="mini"><thead><tr><th>Date</th><th>Description</th>' + (one ? '<th>Work type</th><th>Fee type</th>' : '') +
     '<th class="num">Qty</th><th class="num">Unit price</th><th class="num">Amount</th></tr></thead><tbody>' +
-    (d.lines.map((l) => '<tr><td>' + esc(l.description) + '</td>' + (one ? '<td>' + esc(one.workType || '—') + '</td><td>' + esc(one.feeType || '—') + '</td>' : '') +
+    (d.lines.map((l) => '<tr><td class="nowrap">' + esc(dmy(l.date) || '—') + '</td><td>' + esc(l.description) + '</td>' + (one ? '<td>' + esc(one.workType || '—') + '</td><td>' + esc(one.feeType || '—') + '</td>' : '') +
       '<td class="num">' + num(l.quantity) + '</td><td class="num">' + m(l.unitPrice) + '</td><td class="num">' + m(l.amount) + '</td></tr>').join('') ||
-      '<tr><td colspan="6" class="muted">No line items.</td></tr>') +
-    '</tbody><tfoot><tr><td colspan="' + (one ? 5 : 3) + '">Total' + (d.taxTotal ? ' (incl. tax ' + m(d.taxTotal) + ')' : '') + '</td><td class="num">' + m(d.total) + '</td></tr></tfoot></table>';
+      '<tr><td colspan="7" class="muted">No line items.</td></tr>') +
+    '</tbody><tfoot><tr><td colspan="' + (one ? 6 : 4) + '">Total' + (d.taxTotal ? ' (incl. tax ' + m(d.taxTotal) + ')' : '') + '</td><td class="num">' + m(d.total) + '</td></tr></tfoot></table>';
 
   if (d.work.length) {
     html += '<h3>Work items</h3>' + d.work.map((w) =>
@@ -1350,7 +1560,7 @@ function render() {
   const rows = visible();
   $('table').classList.toggle('reloading', state.loading === 'reload' && state.invoices.length > 0);
   if (state.loading === 'reload' && !state.invoices.length) {
-    $('rows').innerHTML = '<tr class="loading-row"><td colspan="11"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr>';
+    $('rows').innerHTML = '<tr class="loading-row"><td colspan="12"><span class="inner"><span class="spinner big"></span>Loading approved invoices from Karbon…</span></td></tr>';
   } else $('rows').innerHTML = rows.map((inv) => {
     const done = inOdoo(inv);
     const diff = amountDiffers(inv);
@@ -1360,11 +1570,12 @@ function render() {
       '<td>' + esc(inv.date) + '</td><td>' + esc(inv.dueDate) + '</td>' +
       '<td class="client">' + esc(inv.client) + '</td>' +
       '<td class="cf">' + clientFieldCell(inv, 'company') + '</td>' +
+      '<td class="cf">' + clientFieldCell(inv, 'portfolio') + '</td>' +
       '<td class="num">' + esc(money(inv.total, inv.currency)) + '</td>' +
       '<td class="num">' + odooAmountCell(inv) + '</td>' +
       '<td>' + odooCell(inv) + '</td><td class="odoo-client">' + odooClientCell(inv) + '</td>' +
       '<td class="actions"><button class="eye" type="button" data-view="' + esc(inv.key) + '" title="View invoice details" aria-label="View details of ' + esc(inv.number) + '">' + EYE_ICON + '</button></td></tr>';
-  }).join('') || '<tr><td colspan="11" style="color:var(--muted)">No invoices to show.</td></tr>';
+  }).join('') || '<tr><td colspan="12" style="color:var(--muted)">No invoices to show.</td></tr>';
 
   const selectable = rows.filter((inv) => !inOdoo(inv));
   $('all').checked = selectable.length > 0 && selectable.every((inv) => state.selected.has(inv.key));
@@ -1424,8 +1635,9 @@ async function loadCompanies() {
     '<option value="' + c.id + '" data-name="' + esc(c.name) + '">' + esc(c.name) + (c.currency ? ' (' + esc(c.currency) + ')' : '') + '</option>').join('');
   $('company').innerHTML = '<option value="">Choose a company…</option>' + options;
   $('settingsCompany').innerHTML = options;
+  $('portfolioCompany').innerHTML = options;
   const preselect = companies.length === 1 ? companies[0].id : companies.some((c) => c.id === defaultId) ? defaultId : null;
-  if (preselect) { $('company').value = String(preselect); $('settingsCompany').value = String(preselect); }
+  if (preselect) { $('company').value = String(preselect); $('settingsCompany').value = String(preselect); $('portfolioCompany').value = String(preselect); }
 }
 
 const companyName = () => ($('company').value ? $('company').selectedOptions[0].dataset.name : '');
@@ -1670,7 +1882,7 @@ const excelDate = (iso) => (iso ? (Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) -
 
 function buildXlsx(rows) {
   const cols = [
-    ['Invoice', 'text', 12], ['Invoice date', 'date', 13], ['Due date', 'date', 13], ['Client', 'text', 36], ['Company', 'text', 20], ['Currency', 'text', 10],
+    ['Invoice', 'text', 12], ['Invoice date', 'date', 13], ['Due date', 'date', 13], ['Client', 'text', 36], ['Company', 'text', 20], ['Portfolio', 'text', 20], ['Currency', 'text', 10],
     ['Karbon amount', 'money', 15], ['Odoo amount', 'money', 15], ['Difference', 'money', 13], ['Odoo invoice', 'text', 18],
     ['Odoo status', 'text', 12], ['Odoo company', 'text', 20], ['Odoo client', 'text', 36],
   ];
@@ -1687,7 +1899,7 @@ function buildXlsx(rows) {
     const o = inv.odoo;
     const shade = amountDiffers(inv) ? 3 : 0;
     const values = [
-      inv.number, excelDate(inv.date), excelDate(inv.dueDate), inv.client, clientFieldOf(inv, 'company'), inv.currency, inv.total,
+      inv.number, excelDate(inv.date), excelDate(inv.dueDate), inv.client, clientFieldOf(inv, 'company'), clientFieldOf(inv, 'portfolio'), inv.currency, inv.total,
       o?.amount ?? null, o && o.amount != null ? Math.round((o.amount - inv.total) * 100) / 100 : null,
       o ? o.name || 'Draft #' + o.id : '', o ? ({ draft: 'Draft', posted: 'Posted' })[o.state] || o.state : '', o?.company || '', o?.partner || '',
     ];
@@ -1750,17 +1962,24 @@ $('rows').addEventListener('click', (e) => {
   if (view) openDetail(view.dataset.view);
 });
 // User menu: Settings (accounting managers) and Sign out.
-if (CAN_CONFIGURE) $('settingsBtn').hidden = false;
+if (CAN_CONFIGURE) { $('settingsBtn').hidden = false; $('portfolioBtn').hidden = false; }
 $('userInitials').textContent = $('userName').textContent.trim().split(/ +/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
 const setMenu = (open) => { $('userMenu').hidden = !open; $('userBtn').setAttribute('aria-expanded', String(open)); };
 $('userBtn').addEventListener('click', (e) => { e.stopPropagation(); setMenu($('userMenu').hidden); });
 document.addEventListener('click', (e) => { if (!e.target.closest('.user-menu')) setMenu(false); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('userMenu').hidden) { setMenu(false); $('userBtn').focus(); } });
 $('settingsBtn').addEventListener('click', () => { setMenu(false); openSettings(); });
+$('portfolioBtn').addEventListener('click', () => { setMenu(false); openPortfolio(); });
+$('portfolioCompany').addEventListener('change', () => openPortfolio());
+$('portfolioForm').addEventListener('submit', savePortfolio);
+$('portfolioCancel').addEventListener('click', () => $('portfolioDialog').close());
+$('portfolioClose').addEventListener('click', () => $('portfolioDialog').close());
+$('portfolioBody').addEventListener('change', updatePortfolioCount);
 $('settingsCompany').addEventListener('change', () => openSettings());
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-open-settings]');
   if (btn) openSettings(JSON.parse(btn.dataset.openSettings));
+  if (e.target.closest('[data-open-portfolio]')) openPortfolio();
 });
 $('settingsForm').addEventListener('submit', saveSettings);
 $('settingsCancel').addEventListener('click', () => $('settingsDialog').close());
