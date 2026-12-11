@@ -44,8 +44,9 @@ number, invoice date, due date, amount, or amount differences only; they search 
 
 - The company list comes from Odoo: the API user's Allowed Companies. Add a company there to make it selectable.
 - Sign in with an Odoo username and password from the `ODOO_DB` database (an Odoo API key also works, and is
-  required for users with two-factor authentication). Only users allowed to create customer invoices can sign in,
-  and the company list only shows companies that user may use in Odoo. Passwords are never stored: the session is a
+  required for users with two-factor authentication). Any user can sign in, but only users allowed to
+  create customer invoices can send them: for others the page is read-only with a red bar saying so, and `/api/push`
+  returns 403. This is checked at sign-in, so a rights change needs a new sign-in. The company list only shows companies that user may use in Odoo. Passwords are never stored: the session is a
   signed cookie that lasts 8 hours. Set `SESSION_SECRET` to sign it; otherwise a key derived from `ODOO_API_KEY` is
   used. After 5 failed sign-ins a username is locked for 5 minutes.
 - Invoices are still created through the API user (`ODOO_USERNAME`), so in Odoo they show that user as the

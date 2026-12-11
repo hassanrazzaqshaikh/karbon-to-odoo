@@ -110,7 +110,7 @@
         <li>Enter your <strong>Odoo password</strong>.</li>
         <li>Click <span class="ui">Sign in</span>. The invoice list opens.</li>
       </ol>
-      <div class="note"><strong>Who can sign in?</strong> Any Odoo user who is allowed to create customer invoices in Odoo. If you see <em>"Your Odoo user is not allowed to create customer invoices"</em>, ask your Odoo administrator to give you invoicing rights.</div>
+      <div class="note"><strong>Who can sign in?</strong> Any active Odoo user. Only users who are allowed to create customer invoices in Odoo can send invoices. If a red bar at the top says <em>"Your Odoo user is not allowed to create customer invoices"</em>, you can browse invoices but the checkboxes and <strong>Send to Odoo</strong> are turned off. Ask your Odoo administrator for invoicing rights, then sign out and sign in again.</div>
       <div class="note"><strong>Two-factor authentication.</strong> If your Odoo login uses an authenticator app, enter an <strong>Odoo API key</strong> instead of your password. Create one in Odoo under <em>My Profile › Account Security › New API Key</em>.</div>
     </div>
   </div>
@@ -337,7 +337,7 @@
     <tbody>
       <tr><td>Wrong Odoo username or password</td><td>Check both and try again. Use the same details as for Odoo itself. With two-factor authentication, use an Odoo API key as the password.</td></tr>
       <tr><td>Too many failed sign-ins. Try again in 5 minute(s).</td><td>Wait 5 minutes, then sign in with the correct password.</td></tr>
-      <tr><td>Your Odoo user is not allowed to create customer invoices</td><td>Ask your Odoo administrator for invoicing rights.</td></tr>
+      <tr><td>Your Odoo user is not allowed to create customer invoices</td><td>Shown as a red bar at the top of the page; sending is turned off. Ask your Odoo administrator for invoicing rights, then sign out and sign in again.</td></tr>
       <tr><td>Your session has ended, please sign in again</td><td>You were signed in for more than 8 hours, or signed out. Sign in again.</td></tr>
       <tr><td>A company is missing from the Odoo company list</td><td>Ask your Odoo administrator to add the company to your user's <em>Allowed Companies</em>, then sign in again.</td></tr>
       <tr><td>Currency XXX is not active in Odoo…</td><td>Ask your Odoo administrator to activate the currency (<em>Accounting › Configuration › Currencies</em>), then send the invoice again.</td></tr>

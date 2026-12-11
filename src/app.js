@@ -120,6 +120,12 @@ async function respond(res, label, work) {
   }
 }
 
+const NO_INVOICE_RIGHTS = 'Your Odoo user is not allowed to create customer invoices';
+// Every endpoint that writes through the API user checks this itself; the disabled buttons on the page are only a hint.
+// canInvoice sits in the signed session cookie, so the browser cannot change it (readSession rejects a bad signature).
+// Sessions from before canInvoice existed could only be made by users who passed the check, so missing means allowed.
+const mayInvoice = (user) => user.canInvoice !== false;
+
 // Odoo 18+ has has_access; older versions have check_access_rights.
 async function canCreateInvoices(client) {
   try {
@@ -164,14 +170,17 @@ export async function handleLogin(req, res) {
     failedLogins.delete(key);
 
     userClient.uid = uid;
-    if (!(await canCreateInvoices(userClient))) {
-      throw Object.assign(new Error('Your Odoo user is not allowed to create customer invoices'), { status: 403 });
-    }
+    // Users without invoicing rights may still sign in to look; the page disables sending and /api/push refuses it.
+    // The user's password is not kept, so this is checked here, once, and holds until they sign in again.
+    const canInvoice = await canCreateInvoices(userClient).catch((err) => {
+      console.error(`[app login] invoice rights check failed for ${login}: ${err.message}`);
+      return false;
+    });
     const [user] = await odoo.searchRead('res.users', [['id', '=', uid]], ['name']);
-    const session = { uid, login, name: user?.name || login, canConfigure: await canConfigure(odoo, uid).catch(() => false), exp: Date.now() + SESSION_HOURS * 3600 * 1000 };
+    const session = { uid, login, name: user?.name || login, canInvoice, canConfigure: await canConfigure(odoo, uid).catch(() => false), exp: Date.now() + SESSION_HOURS * 3600 * 1000 };
     const data = Buffer.from(JSON.stringify(session)).toString('base64url');
     res.setHeader('Set-Cookie', sessionCookie(req, `${data}.${sign(data)}`, SESSION_HOURS * 3600));
-    console.log(`[app login] ${login} (uid ${uid}) signed in`);
+    console.log(`[app login] ${login} (uid ${uid}) signed in${canInvoice ? '' : ' without invoicing rights'}`);
     return { ok: true, name: session.name };
   });
 }
@@ -468,6 +477,8 @@ export async function handlePartners(req, res) {
       });
       return { partners: partners.map((p) => ({ id: p.id, name: p.display_name, email: p.email || null })) };
     }
+    // New customers are only made while sending an invoice, so the same rights apply.
+    if (!mayInvoice(user)) throw Object.assign(new Error(NO_INVOICE_RIGHTS), { status: 403 });
     const body = await readJson(req).catch((err) => {
       throw badRequest(err.message);
     });
@@ -637,6 +648,7 @@ export async function handlePush(req, res) {
   if (!user) return;
   if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
   await respond(res, 'push', async () => {
+    if (!mayInvoice(user)) throw Object.assign(new Error(NO_INVOICE_RIGHTS), { status: 403 });
     const body = await readJson(req).catch((err) => {
       throw badRequest(err.message);
     });
@@ -697,7 +709,7 @@ export async function handleApp(req, res) {
     return false;
   });
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(PAGE.replace('__VERSION__', () => escapeHtml(versionLabel)).replace('__USER__', () => escapeHtml(user.name)).replace('__CAN_CONFIGURE__', () => (allowed ? 'true' : 'false')));
+  res.end(PAGE.replace('__VERSION__', () => escapeHtml(versionLabel)).replace('__USER__', () => escapeHtml(user.name)).replace('__CAN_CONFIGURE__', () => (allowed ? 'true' : 'false')).replace('__CAN_INVOICE__', () => (mayInvoice(user) ? 'true' : 'false')).replace('__NO_INVOICE_RIGHTS__', () => escapeHtml(NO_INVOICE_RIGHTS)));
 }
 
 // GET /login -> the sign-in page, or straight to the picker when already signed in.
@@ -876,10 +888,17 @@ ${BRAND_HEAD}
   th, td { padding-left: 8px; padding-right: 8px; }
   .cell-sub { display: block; font-size: 12px; color: var(--muted); }
   @media (max-width: 640px) { .brand { width: 100%; } input[type=search] { min-width: 0; flex: 1; } }
+  .snackbar { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 10px 16px; background: var(--bad); color: #fff; font-weight: 500; text-align: center; }
+  .snackbar[hidden] { display: none; }
+  .snackbar-icon { flex: none; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: #fff; color: var(--bad); font-size: 13px; font-weight: 700; }
 </style>
 </head>
 <body>
 <header>
+  <div id="noRights" class="snackbar" role="alert" hidden>
+    <span class="snackbar-icon" aria-hidden="true">!</span>
+    <span>__NO_INVOICE_RIGHTS__. You can browse invoices, but sending to Odoo is turned off. Ask your Odoo administrator for invoicing rights, then sign in again.</span>
+  </div>
   <div class="wrap">
     <div class="bar">
       <a class="brand" href="/">${LOGO_SVG}<span><span class="brand-name">${APP_NAME}</span><span class="brand-tag">${TAGLINE}</span></span></a>
@@ -1190,6 +1209,12 @@ function filtered() {
 }
 
 const CAN_CONFIGURE = __CAN_CONFIGURE__;
+// Without invoicing rights the page is read-only: no selecting, no sending (the server refuses /api/push as well).
+const CAN_INVOICE = __CAN_INVOICE__;
+if (!CAN_INVOICE) {
+  $('noRights').hidden = false;
+  $('send').title = $('noRights').textContent.trim();
+}
 let comboSeq = 0;
 
 // Turns a <select> into a searchable dropdown: type to filter, arrows to move, Enter to pick, Esc to close.
@@ -1565,7 +1590,7 @@ function render() {
     const done = inOdoo(inv);
     const diff = amountDiffers(inv);
     return '<tr class="' + [done && !diff ? 'done' : '', diff ? 'diff' : ''].join(' ').trim() + '"' + (diff ? ' title="The Odoo amount is different from Karbon"' : '') + '>' +
-      '<td><input type="checkbox" data-key="' + esc(inv.key) + '"' + (state.selected.has(inv.key) ? ' checked' : '') + (done || state.busy ? ' disabled' : '') + ' aria-label="Select ' + esc(inv.number) + '"></td>' +
+      '<td><input type="checkbox" data-key="' + esc(inv.key) + '"' + (state.selected.has(inv.key) ? ' checked' : '') + (done || state.busy || !CAN_INVOICE ? ' disabled' : '') + ' aria-label="Select ' + esc(inv.number) + '"></td>' +
       '<td>' + esc(inv.number) + '</td>' +
       '<td>' + esc(inv.date) + '</td><td>' + esc(inv.dueDate) + '</td>' +
       '<td class="client">' + esc(inv.client) + '</td>' +
@@ -1579,7 +1604,7 @@ function render() {
 
   const selectable = rows.filter((inv) => !inOdoo(inv));
   $('all').checked = selectable.length > 0 && selectable.every((inv) => state.selected.has(inv.key));
-  $('all').disabled = state.busy || !selectable.length;
+  $('all').disabled = state.busy || !selectable.length || !CAN_INVOICE;
   renderMatchInfo(rows);
   renderSortHeaders();
   $('more').hidden = !state.hasMore;
@@ -1588,7 +1613,7 @@ function render() {
   $('reload').disabled = state.busy;
   $('export').disabled = state.busy || !rows.length;
   const n = state.selected.size;
-  $('send').disabled = state.busy || !n;
+  $('send').disabled = state.busy || !n || !CAN_INVOICE;
   $('send').textContent = n ? 'Send ' + n + ' to Odoo' : 'Send to Odoo';
 }
 
