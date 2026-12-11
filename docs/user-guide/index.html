@@ -69,7 +69,6 @@
   .cover .meta { padding: 0 22mm 16mm; color: var(--muted); font-size: 9.5pt; display: flex; justify-content: space-between; }
 </style>
 </head>
-<body>
 
 <!-- ============ COVER ============ -->
 <div class="cover">
@@ -80,22 +79,24 @@
     <p class="title">User Guide</p>
   </div>
   <div class="body">
-    <p>KarboSync takes the invoices you have <strong>approved in Karbon</strong> and creates them as customer invoices in <strong>Odoo</strong>. You choose which invoices to send, which Odoo company they belong to, which Odoo customer they are billed to, and whether they become separate Odoo invoices or one combined invoice.</p>
-    <p>This guide walks through signing in, finding invoices, selecting them and sending them to Odoo, with step-by-step examples for the most common situations.</p>
+    <p>KarboSync takes the invoices you have <strong>approved in Karbon</strong> and creates them as customer invoices in <strong>Odoo</strong>. You choose which invoices to send, which Odoo company they are posted to, which Odoo customer they are billed to, and whether they become separate Odoo invoices or one combined invoice. Each line is posted to the right <strong>income account</strong> and <strong>analytic account</strong> automatically.</p>
+    <p>This guide covers signing in, finding and checking invoices, sending them to Odoo, and, for accounting managers, setting up the account mappings. It includes step-by-step examples for the most common situations.</p>
     <div class="toc">
       <div><span>1</span>Signing in</div>
       <div><span>2</span>The approved invoice list</div>
-      <div><span>3</span>Choosing the Odoo company</div>
-      <div><span>4</span>Selecting invoices</div>
-      <div><span>5</span>The Send to Odoo window</div>
-      <div><span>6</span>Step-by-step examples</div>
-      <div><span>7</span>What you will see in Odoo</div>
-      <div><span>8</span>Sending again and avoiding duplicates</div>
-      <div><span>9</span>Troubleshooting</div>
-      <div><span>10</span>Quick reference</div>
+      <div><span>3</span>Finding invoices and exporting</div>
+      <div><span>4</span>Invoice details</div>
+      <div><span>5</span>Selecting invoices</div>
+      <div><span>6</span>The Send window</div>
+      <div><span>7</span>Step-by-step examples</div>
+      <div><span>8</span>GL Mapping and Portfolio Mapping</div>
+      <div><span>9</span>What you will see in Odoo</div>
+      <div><span>10</span>Sending again, duplicates and differences</div>
+      <div><span>11</span>Troubleshooting</div>
+      <div><span>12</span>Quick reference</div>
     </div>
   </div>
-  <div class="meta"><span>App address: <strong>https://karbon-to-odoo.vercel.app</strong></span><span>Version 1.0 · November 2026</span></div>
+  <div class="meta"><span>App address: <strong>https://karbon-to-odoo.vercel.app</strong></span><span>Version 1.1 · December 2026</span></div>
 </div>
 
 <!-- ============ 1. SIGN IN ============ -->
@@ -110,92 +111,125 @@
         <li>Enter your <strong>Odoo password</strong>.</li>
         <li>Click <span class="ui">Sign in</span>. The invoice list opens.</li>
       </ol>
-      <div class="note"><strong>Who can sign in?</strong> Any active Odoo user. Only users who are allowed to create customer invoices in Odoo can send invoices. If a red bar at the top says <em>"Your Odoo user is not allowed to create customer invoices"</em>, you can browse invoices but the checkboxes and <strong>Send to Odoo</strong> are turned off. Ask your Odoo administrator for invoicing rights, then sign out and sign in again.</div>
       <div class="note"><strong>Two-factor authentication.</strong> If your Odoo login uses an authenticator app, enter an <strong>Odoo API key</strong> instead of your password. Create one in Odoo under <em>My Profile › Account Security › New API Key</em>.</div>
+      <figure><img src="img/02-login-error.png" alt="Sign-in error"><figcaption>Sign-in problems are shown in red under the button.</figcaption></figure>
     </div>
   </div>
+  <h3>Who can do what</h3>
+  <table>
+    <thead><tr><th style="width:34%">Odoo user</th><th>In KarboSync</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Any active Odoo user</strong></td><td>Can sign in, browse and filter invoices, open invoice details and export to Excel.</td></tr>
+      <tr><td><strong>Users allowed to create customer invoices</strong></td><td>Can also select invoices and send them to Odoo.</td></tr>
+      <tr><td><strong>Accounting managers and Odoo administrators</strong></td><td>Can also open <span class="ui">GL Mapping</span> and <span class="ui">Portfolio Mapping</span> to set up the income and analytic accounts (section 8).</td></tr>
+    </tbody>
+  </table>
+  <p>If your Odoo user is not allowed to create customer invoices, a red bar at the top of the page says so. You can still look around, but the checkboxes and <span class="ui">Send to Odoo</span> are turned off.</p>
+  <figure><img src="img/03-no-rights.png" alt="Red bar for users without invoicing rights"><figcaption>Signed in without invoicing rights: the page is read-only.</figcaption></figure>
+  <div class="note"><strong>Just got invoicing rights?</strong> Your rights are checked when you sign in. After your Odoo administrator changes them, click your name, then <span class="ui">Sign out</span>, and sign in again.</div>
   <h3>Staying signed in and signing out</h3>
-  <div class="two">
-    <ul>
-      <li>You stay signed in for <strong>8 hours</strong>. After that KarboSync takes you back to the sign-in page.</li>
-      <li>To sign out, click <span class="ui">Sign out</span> next to your name at the top of the page. Always sign out on a shared computer.</li>
-      <li>After <strong>5 wrong passwords</strong> in a row, that username is locked for <strong>5 minutes</strong>. Wait, then try again.</li>
-    </ul>
-    <figure><div class="crop error"><img src="img/02-login-error.png" alt="Sign-in error"></div><figcaption>Sign-in problems are shown in red under the button.</figcaption></figure>
-  </div>
+  <ul>
+    <li>You stay signed in for <strong>8 hours</strong>. After that KarboSync takes you back to the sign-in page.</li>
+    <li>To sign out, click <strong>your name</strong> at the top right, then <span class="ui">Sign out</span>. Always sign out on a shared computer.</li>
+    <li>After <strong>5 wrong passwords</strong> in a row, that username is locked for <strong>5 minutes</strong>. Wait, then try again.</li>
+  </ul>
 </section>
 
 <!-- ============ 2. LIST ============ -->
 <section>
   <h2><span class="num">2</span>The approved invoice list</h2>
-  <p>After signing in, KarboSync loads your <strong>approved Karbon invoices</strong>, newest first. Only invoices with the status <strong>Approved</strong> are listed: approve an invoice in Karbon first and it appears here. While the list loads you see a spinning loader; this usually takes a few seconds.</p>
-  <figure><img src="img/04-list.png" alt="The approved invoice list"><figcaption>The main screen: the toolbar at the top and the approved Karbon invoices below.</figcaption></figure>
-  <h3>Reading the list</h3>
+  <p>After signing in, KarboSync loads your <strong>approved Karbon invoices</strong>, newest first, 100 at a time. Only invoices with the status <strong>Approved</strong> are listed: approve an invoice in Karbon first and it appears here.</p>
+  <figure><img src="img/04-list.png" alt="The approved invoice list"><figcaption>The main screen: the top bar, the filters, and the approved Karbon invoices.</figcaption></figure>
+  <h3>Columns</h3>
   <table>
-    <thead><tr><th style="width:28%">Part of the screen</th><th>What it means</th></tr></thead>
+    <thead><tr><th style="width:26%">Column</th><th>What it shows</th></tr></thead>
     <tbody>
       <tr><td><strong>Invoice, Date, Due</strong></td><td>The Karbon invoice number, invoice date and payment due date.</td></tr>
       <tr><td><strong>Client</strong></td><td>The client the invoice is for in Karbon.</td></tr>
-      <tr><td><strong>Total</strong></td><td>The invoice total in its own currency.</td></tr>
-      <tr><td><strong>Odoo</strong></td><td>Empty when the invoice is not in Odoo yet. Otherwise it shows the Odoo invoice (for example <em>Draft #37</em> or <em>INV/2026/00038</em>), the Odoo company and the Odoo customer. Click the invoice to open it in Odoo.</td></tr>
-      <tr><td><strong>Status line</strong></td><td>Under the toolbar, for example <em>"Showing 13 of 412 approved invoices · 11 not yet in Odoo"</em>. It also shows progress and results while sending.</td></tr>
+      <tr><td><strong>Company, Portfolio</strong></td><td>The <em>Company</em> and <em>Portfolio</em> fields of the client in Karbon. They load a moment after the list (a small spinner shows meanwhile). The Portfolio decides the invoice's analytic account in Odoo.</td></tr>
+      <tr><td><strong>Karbon amount</strong></td><td>The invoice total in Karbon, in its own currency.</td></tr>
+      <tr><td><strong>Odoo amount</strong></td><td>The amount of the matching Odoo invoice, once it is in Odoo. For a combined Odoo invoice, the part of it that belongs to this Karbon invoice.</td></tr>
+      <tr><td><strong>Odoo invoice</strong></td><td>Empty until the invoice is in Odoo. Then it shows the Odoo invoice (for example <em>Draft #37</em> or <em>INV/2026/00038</em>) and, under it, the Odoo company. Click it to open the invoice in Odoo.</td></tr>
+      <tr><td><strong>Odoo client</strong></td><td>The Odoo customer the invoice was billed to.</td></tr>
+      <tr><td><strong>Eye icon</strong></td><td>Opens the invoice details (section 4).</td></tr>
     </tbody>
   </table>
-  <h3>Toolbar</h3>
-  <table>
-    <thead><tr><th style="width:28%">Control</th><th>What it does</th></tr></thead>
-    <tbody>
-      <tr><td><span class="ui">Filter by number or client</span></td><td>Shows only invoices whose number or client name contains what you type. It searches the invoices already loaded on the page.</td></tr>
-      <tr><td><span class="ui">Hide invoices already in Odoo</span></td><td>On by default, so the list shows only what still needs sending. Untick it to see everything, including invoices already in Odoo.</td></tr>
-      <tr><td><span class="ui">Reload</span></td><td>Fetches the list again from Karbon and Odoo. Use it after approving new invoices in Karbon, or after changing invoices in Odoo. It clears your current selection.</td></tr>
-      <tr><td><span class="ui">Load more</span></td><td>At the bottom of the list. Loads the next 100 older invoices.</td></tr>
-    </tbody>
-  </table>
-  <div class="note"><strong>Looking for an older invoice?</strong> The filter only searches invoices loaded on the page. If you can't find one, click <span class="ui">Load more</span> until it appears, or until the button disappears.</div>
+  <ul>
+    <li><strong>Sorting.</strong> Click a column heading to sort by it; click again to reverse the order. Empty values always go last.</li>
+    <li><strong>Status line.</strong> Under the filters, for example <em>"Showing 13 of 412 approved invoices · 10 not yet in Odoo · 1 with a different amount in Odoo"</em>. It also shows progress and results while sending.</li>
+    <li><strong>Load more.</strong> At the bottom of the list. Loads the next 100 older invoices.</li>
+    <li><strong>Reload.</strong> Fetches the list again from Karbon and Odoo, including the Company and Portfolio fields. Use it after approving invoices in Karbon or changing invoices in Odoo. It clears your selection.</li>
+  </ul>
 </section>
 
-<div>
-  <h3>Invoices already in Odoo</h3>
-  <p>Untick <span class="ui">Hide invoices already in Odoo</span> to see them. Their checkbox is greyed out, because an invoice can only be in Odoo once.</p>
-  <figure><img src="img/06-already-in-odoo.png" alt="Invoices already in Odoo"><figcaption>With the box unticked: KIN-12034 is already confirmed in Odoo as INV/2026/00038 and KIN-12032 is in Odoo as a draft. Neither can be selected.</figcaption></figure>
-  <div class="note"><strong>Cancelled in Odoo?</strong> If an Odoo invoice is <strong>cancelled</strong>, KarboSync no longer counts it. After a <span class="ui">Reload</span>, the Karbon invoice appears again as "not in Odoo" and can be sent again.</div>
+<!-- ============ 3. FIND ============ -->
+<section>
+  <h2><span class="num">3</span>Finding invoices and exporting</h2>
+  <table>
+    <thead><tr><th style="width:30%">Filter</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td><span class="ui">Client or invoice no.</span></td><td>Shows invoices whose number, Karbon client, Odoo client, Company or Portfolio contains what you type.</td></tr>
+      <tr><td><span class="ui">Invoice date</span>, <span class="ui">Due date</span></td><td>From and to dates. Fill in one or both.</td></tr>
+      <tr><td><span class="ui">Karbon amount</span></td><td>Minimum and maximum Karbon amount.</td></tr>
+      <tr><td><span class="ui">Clear filters</span></td><td>Empties all the filters above and turns off <em>Only amount differences</em>.</td></tr>
+      <tr><td><span class="ui">Hide invoices already in Odoo</span></td><td>On by default, so the list shows only what still needs sending. Untick it to see everything.</td></tr>
+      <tr><td><span class="ui">Only amount differences</span></td><td>Shows only invoices whose Odoo amount (or currency) is different from Karbon, for example because the invoice was changed in Karbon after it was sent. These rows are highlighted in amber.</td></tr>
+    </tbody>
+  </table>
+  <div class="note"><strong>Searching older invoices.</strong> Filters only search the invoices loaded on the page. While a filter is on, a line under the status says how many invoices match and, if not everything is loaded, offers <span class="ui">Load all … to search everything</span>. Click it to load every approved invoice and search them all.</div>
+  <h3>Invoices already in Odoo and amount differences</h3>
+  <figure><img src="img/06-already-in-odoo.png" alt="Invoices already in Odoo"><figcaption>With <em>Hide invoices already in Odoo</em> unticked. KIN-12038 is confirmed in Odoo and KIN-12037 is a draft; neither can be selected. KIN-12036 is highlighted because Odoo has $2,890.00 and Karbon $2,980.00.</figcaption></figure>
+  <h3>Export to Excel</h3>
+  <p><span class="ui">Export to Excel</span> downloads an <code>.xlsx</code> file of the rows <strong>currently shown</strong>, so set the filters first. It has the invoice and due dates, Karbon client, Company, Portfolio, currency, Karbon amount, Odoo amount, the <strong>difference</strong>, and the Odoo invoice, status, company and client. Rows with a different amount are highlighted, and the header row has filters ready to use. To export every approved invoice, use <span class="ui">Load all</span> (or <span class="ui">Load more</span> until it disappears) first.</p>
+</section>
 
-  <h2 style="margin-top:10mm; break-before: page"><span class="num">3</span>Choosing the Odoo company</h2>
-  <p>Pick the Odoo company the invoices belong to in the <span class="ui">Odoo company</span> drop-down at the top right. The currency after the name is that company's own currency.</p>
-  <figure><img src="img/05-header.png" alt="The toolbar"><figcaption>The top bar: your name and Sign out, the Odoo company, and the Send button.</figcaption></figure>
-  <ul>
-    <li>The list only contains the companies <strong>your Odoo user is allowed to use</strong>. If a company is missing, ask your Odoo administrator to add it to your <em>Allowed Companies</em>.</li>
-    <li>If you only have one company, it is chosen for you.</li>
-    <li>Everything you send goes to the company selected at that moment. You can change company between sends.</li>
-  </ul>
-</div>
+<!-- ============ 4. DETAILS ============ -->
+<section>
+  <h2><span class="num">4</span>Invoice details</h2>
+  <p>Click the <strong>eye icon</strong> at the end of a row to see the whole invoice without leaving KarboSync. Nothing can be changed here; click <span class="ui">Close</span> when done.</p>
+  <div class="two">
+    <figure><img src="img/15-detail.png" alt="Invoice details"><figcaption>Details of KIN-12043, loaded from Karbon.</figcaption></figure>
+    <div>
+      <ul>
+        <li><strong>Invoice:</strong> client, address, email, dates, status, currency, subtotal, tax, total and amount due.</li>
+        <li><strong>Odoo:</strong> the Odoo invoice with its status, amount, company and client, or <em>Not in Odoo yet</em>. Highlighted in amber when the Odoo amount is different.</li>
+        <li><strong>Line items:</strong> date, description, quantity, unit price and amount of each line.</li>
+        <li><strong>Work items:</strong> work type, fee type and the time entries with their <strong>task types</strong>, which decide the income accounts.</li>
+        <li>Services, expenses, payments and notes, when the invoice has them.</li>
+      </ul>
+      <div class="note">If a task type on the invoice has no income account yet, a warning at the top says so; see section 8.</div>
+    </div>
+  </div>
+</section>
 
-<!-- ============ 4. SELECT ============ -->
-<div>
-  <h2 style="margin-top:10mm"><span class="num">4</span>Selecting invoices</h2>
+<!-- ============ 5. SELECT ============ -->
+<section>
+  <h2><span class="num">5</span>Selecting invoices</h2>
   <ul>
     <li>Tick the box at the start of each invoice you want to send.</li>
-    <li>The box in the header row selects or clears <strong>all invoices currently shown</strong>. Combine it with the filter to select, for example, every invoice for one client.</li>
-    <li>The <span class="ui">Send to Odoo</span> button changes to show how many you have selected and where they will go, for example <span class="ui">Send 3 to Teak Central</span>.</li>
-    <li>Your selection is kept when you filter, so you can filter for one client, tick their invoices, then filter for another client and tick more.</li>
+    <li>The box in the header row selects or clears <strong>all invoices currently shown</strong>. Combine it with the filters to select, for example, every invoice for one client.</li>
+    <li>The <span class="ui">Send to Odoo</span> button at the top shows how many you have selected, for example <span class="ui">Send 3 to Odoo</span>.</li>
+    <li>Your selection is kept when you filter, so you can filter for one client, tick their invoices, then filter for another and tick more.</li>
+    <li>Invoices already in Odoo cannot be ticked.</li>
   </ul>
-  <figure><div class="crop select"><img src="img/07-filter-select.png" alt="Filtering and selecting"></div><figcaption>Typing "harbor" in the filter shows the three Harbor Point Dental invoices; the header checkbox selected all three.</figcaption></figure>
-  <div class="note"><strong>Tip.</strong> Before sending, check the <strong>Odoo company</strong> drop-down. The button text always tells you the company that will be used.</div>
-</div>
+  <figure><img src="img/07-filter-select.png" alt="Filtering and selecting"><figcaption>Typing "harbor" shows the three Harbor Point Dental Group invoices; the header checkbox selected all three.</figcaption></figure>
+</section>
 
-<!-- ============ 5. DIALOG ============ -->
+<!-- ============ 6. DIALOG ============ -->
 <section>
-  <h2><span class="num">5</span>The Send to Odoo window</h2>
-  <p>Click <span class="ui">Send … to …</span>. A window opens where you decide <strong>who</strong> the invoices are billed to in Odoo and, when more than one is selected, <strong>how many</strong> Odoo invoices to create. Nothing is sent until you click the button at the bottom of this window; <span class="ui">Cancel</span> closes it without sending.</p>
+  <h2><span class="num">6</span>The Send window</h2>
+  <p>Click <span class="ui">Send … to Odoo</span>. A window opens where you choose <strong>where</strong> and <strong>to whom</strong> the invoices go, and check the accounts they will be posted to. Nothing is sent until you click the button at the bottom; <span class="ui">Cancel</span> closes the window without sending.</p>
   <div class="two">
     <figure><img src="img/08-dialog-match.png" alt="Send window, default options"><figcaption>The window opens with the most common choices already selected.</figcaption></figure>
     <div>
-      <p>The top of the window summarises your selection: how many invoices, which Odoo company, the total, and the Karbon client (or how many different clients).</p>
-      <h3 style="margin-top:2mm">Odoo customer</h3>
+      <p>The title says how many invoices go to which company; under it are the total and the Karbon client (or how many different clients).</p>
+      <h3 style="margin-top:2mm">Post to Odoo company</h3>
+      <p>The Odoo company the invoices are created in. It starts on your default Odoo company. The currency after the name is the company's own currency. Only companies <strong>your Odoo user may use</strong> are listed; if one is missing, ask your Odoo administrator to add it to your <em>Allowed Companies</em>.</p>
+      <h3>Odoo customer</h3>
       <table>
         <tbody>
-          <tr><td style="width:44%"><strong>Match each invoice's Karbon client</strong><br><em>(default)</em></td><td>Each invoice goes to the Odoo customer with <strong>exactly the same name</strong> as its Karbon client. If no such customer exists, KarboSync creates it.</td></tr>
-          <tr><td><strong>Send all to an existing Odoo customer</strong></td><td>Every selected invoice goes to one customer you pick from Odoo, even if the Karbon client names differ.</td></tr>
+          <tr><td style="width:44%"><strong>Match each invoice's Karbon client</strong><br><em>(default)</em></td><td>Each invoice goes to the Odoo customer with <strong>exactly the same name</strong> as its Karbon client. If there is none, KarboSync creates it.</td></tr>
+          <tr><td><strong>Send all to an existing Odoo customer</strong></td><td>Every selected invoice goes to one customer you pick from Odoo.</td></tr>
           <tr><td><strong>Create a new Odoo customer and send all to it</strong></td><td>KarboSync creates one new Odoo customer with the name you type, and every selected invoice goes to it.</td></tr>
         </tbody>
       </table>
@@ -204,11 +238,23 @@
   <h3>Odoo invoices <span style="font-weight:600;color:var(--muted);font-size:11pt">(only when two or more invoices are selected)</span></h3>
   <table>
     <tbody>
-      <tr><td style="width:36%"><strong>One Odoo invoice per Karbon invoice</strong><br><em>(default)</em></td><td>Each Karbon invoice becomes its own Odoo invoice. Sent one after another; each row shows its own result.</td></tr>
-      <tr><td><strong>Combine into one Odoo invoice</strong></td><td>All selected Karbon invoices become <strong>a single Odoo invoice</strong>. Each Karbon invoice appears as a section heading (its number and date) followed by its lines. The invoices must share <strong>one currency</strong> and go to <strong>one customer</strong>.</td></tr>
+      <tr><td style="width:36%"><strong>One Odoo invoice per Karbon invoice</strong><br><em>(default)</em></td><td>Each Karbon invoice becomes its own Odoo invoice. They are sent one after another, and each row shows its own result.</td></tr>
+      <tr><td><strong>Combine into one Odoo invoice</strong></td><td>All selected Karbon invoices become <strong>a single Odoo invoice</strong>. Each Karbon invoice appears as a section heading (its number and date) followed by its lines. The invoices must share <strong>one currency</strong> and go to <strong>one customer</strong>; at most 50 can be combined.</td></tr>
     </tbody>
   </table>
-  <div class="note"><strong>Which one should I use?</strong> See the <strong>Quick reference</strong> table at the end of this guide: it lists each situation and the exact choices to make.</div>
+  <h3>Income account and Analytic account</h3>
+  <p>These two tables show, before anything is sent, where each invoice will be posted in the chosen company. You don't pick these accounts here: they come from the mappings in section 8.</p>
+  <ul>
+    <li><strong>Income account:</strong> one row per Karbon <strong>task type</strong> on each invoice, with its income account and amount. A line with no task type (for example a fixed fee) uses the sales journal's <em>Default</em> account.</li>
+    <li><strong>Analytic account:</strong> the client's Portfolio and the analytic account it maps to. It is put on every line of the Odoo invoice. A client with no Portfolio, or one that is not mapped, is sent without an analytic account.</li>
+  </ul>
+  <div class="two">
+    <figure><img src="img/13-dialog-unmapped.png" alt="Unmapped task type warning"><figcaption>The task type "Tax Review" has no income account in Teak Central, so Send is turned off.</figcaption></figure>
+    <div>
+      <div class="note warn" style="margin-top:0"><strong>"No income account is mapped for: …"</strong> When a task type has no income account in the chosen company, the invoice <strong>cannot be sent</strong> and the Send button stays grey. An accounting manager can click <span class="ui">Open GL Mapping</span> right there, map the task type and save; the window updates straight away. Otherwise ask an accounting manager to map it.</div>
+      <div class="note"><strong>Changing the company</strong> re-checks the customers and both account tables, because each company has its own customers and mappings.</div>
+    </div>
+  </div>
 </section>
 
 <section>
@@ -221,7 +267,7 @@
         <li>A search box appears, already filled in with the Karbon client name when all selected invoices share one client. Change the text to search Odoo customers by <strong>name or email</strong>.</li>
         <li>Click the customer in the list. Customers you invoice most often are listed first.</li>
       </ol>
-      <div class="note">Only customers that can be used by the selected Odoo company are shown. If a customer is missing, check the company drop-down, or use <strong>Create a new Odoo customer</strong>.</div>
+      <div class="note">Only customers that can be used by the selected Odoo company are shown. If a customer is missing, check the company, or use <strong>Create a new Odoo customer</strong>.</div>
     </div>
   </div>
   <h3>Creating a new Odoo customer</h3>
@@ -238,28 +284,28 @@
   </div>
 </section>
 
-<!-- ============ 6. EXAMPLES ============ -->
+<!-- ============ 7. EXAMPLES ============ -->
 <section>
-  <h2><span class="num">6</span>Step-by-step examples</h2>
+  <h2><span class="num">7</span>Step-by-step examples</h2>
 
   <h3>A. Send invoices, each to its own client (separate invoices)</h3>
   <p>The everyday case: several clients, one Odoo invoice for each Karbon invoice.</p>
   <ol class="steps">
-    <li>Choose the <strong>Odoo company</strong>.</li>
-    <li>Tick the invoices, for example KIN-12038 (Maple Row Bakery) and KIN-12037 (Northgate Logistics).</li>
-    <li>Click <span class="ui">Send 2 to Teak Central</span>.</li>
-    <li>Leave <strong>Match each invoice's Karbon client</strong> and <strong>One Odoo invoice per Karbon invoice</strong> selected.</li>
-    <li>Click <span class="ui">Send 2</span>. The status line shows the progress (<em>"Sending 1 of 2…"</em>) and each row shows its result.</li>
+    <li>Tick the invoices, for example KIN-12044 (Maple Row Bakery), KIN-12043 (Northgate Logistics) and KIN-12034 (Rhine Valley Imports).</li>
+    <li>Click <span class="ui">Send 3 to Odoo</span>.</li>
+    <li>Check <strong>Post to Odoo company</strong>.</li>
+    <li>Leave <strong>Match each invoice's Karbon client</strong> and <strong>One Odoo invoice per Karbon invoice</strong> selected, and check the account tables.</li>
+    <li>Click <span class="ui">Send 3</span>. The status line shows the progress (<em>"Sending 1 of 3…"</em>) and each row shows its result.</li>
   </ol>
-  <figure><img src="img/14-result-separate.png" alt="Results of a separate send"><figcaption>Results: KIN-12038 and KIN-12037 were created as Draft #42 and #43. KIN-12029 failed because its currency (EUR) is not active in Odoo; it stays ticked so you can try again after fixing it.</figcaption></figure>
+  <figure><img src="img/14-result-separate.png" alt="Results of a separate send"><figcaption>KIN-12044 and KIN-12043 were created as Draft #46 and #47. KIN-12034 failed because its currency (EUR) is not active in Odoo; it stays ticked so you can send it again after fixing that.</figcaption></figure>
 </section>
 
 <section>
   <h3 style="margin-top:0">B. Several invoices for one client, combined into one Odoo invoice</h3>
   <p>Use this when a client should receive a single Odoo invoice that covers several Karbon invoices, for example all of this month's work.</p>
   <ol class="steps">
-    <li>Type the client's name in the filter (for example <em>harbor</em>) and tick the invoices, or click the header checkbox to tick all of them.</li>
-    <li>Click <span class="ui">Send 3 to Teak Central</span>.</li>
+    <li>Type the client's name in <span class="ui">Client or invoice no.</span> (for example <em>harbor</em>) and tick the invoices, or click the header checkbox to tick all of them.</li>
+    <li>Click <span class="ui">Send 3 to Odoo</span> and check the company.</li>
     <li>Under <strong>Odoo customer</strong>, choose who is billed:
       <ul>
         <li><strong>Match each invoice's Karbon client</strong>, if the Odoo customer has the same name as the Karbon client, <em>or</em></li>
@@ -274,17 +320,17 @@
     <figure><img src="img/10-dialog-combine.png" alt="Combine into one Odoo invoice"><figcaption>Existing customer + Combine = one Odoo invoice for all three.</figcaption></figure>
     <div>
       <div class="note" style="margin-top:0"><strong>Different Karbon clients?</strong> You can still combine them, but you must choose <strong>an existing</strong> or <strong>new</strong> Odoo customer; "Match each invoice's Karbon client" cannot combine invoices for different clients.</div>
-      <div class="note"><strong>In Odoo</strong> the combined invoice has one section per Karbon invoice (for example <em>KIN-12041 · 2026-11-20</em>) followed by its lines, and its reference lists all three Karbon numbers.</div>
+      <div class="note"><strong>In Odoo</strong> the combined invoice has one section per Karbon invoice (for example <em>KIN-12041 · 2026-12-04</em>) followed by its lines, and its reference lists all three Karbon numbers.</div>
     </div>
   </div>
-  <figure><div class="crop result"><img src="img/12-result-combined.png" alt="Combined result"></div><figcaption>All three Karbon invoices are now in one Odoo invoice, Draft #41, for Harbor Point Dental Group.</figcaption></figure>
+  <figure><img src="img/12-result-combined.png" alt="Combined result"><figcaption>All three Karbon invoices are now in one Odoo invoice, Draft #41, for Harbor Point Dental Group.</figcaption></figure>
 </section>
 
-<div>
-  <h3>C. Several invoices to one existing Odoo customer, kept separate</h3>
+<section>
+  <h3 style="margin-top:0">C. Several invoices to one existing Odoo customer, kept separate</h3>
   <p>Use this when several Karbon clients should be billed to one Odoo customer (for example, a parent company), but each Karbon invoice should stay its own Odoo invoice.</p>
   <ol class="steps">
-    <li>Tick the invoices and click <span class="ui">Send … to …</span>.</li>
+    <li>Tick the invoices and click <span class="ui">Send … to Odoo</span>.</li>
     <li>Choose <strong>Send all to an existing Odoo customer</strong>, search, and click the customer.</li>
     <li>Leave <strong>One Odoo invoice per Karbon invoice</strong> selected.</li>
     <li>Click <span class="ui">Send …</span>. Each Karbon invoice becomes a separate Odoo invoice for that customer.</li>
@@ -292,70 +338,113 @@
 
   <h3>D. A single invoice to a client</h3>
   <ol class="steps">
-    <li>Tick the one invoice and click <span class="ui">Send 1 to …</span>.</li>
-    <li>Choose the customer option you need. The <strong>Odoo invoices</strong> choice is not shown, as there is only one invoice.</li>
+    <li>Tick the one invoice and click <span class="ui">Send 1 to Odoo</span>.</li>
+    <li>Choose the company and customer option you need. The <strong>Odoo invoices</strong> choice is not shown, as there is only one invoice.</li>
     <li>Click <span class="ui">Send 1</span>.</li>
   </ol>
 
   <h3>E. Invoice a client that does not exist in Odoo yet</h3>
-  <p>Two ways, depending on the name you want in Odoo:</p>
   <ul>
     <li><strong>Same name as in Karbon:</strong> use <strong>Match each invoice's Karbon client</strong>. KarboSync creates the customer automatically with the Karbon client name.</li>
     <li><strong>A different name:</strong> use <strong>Create a new Odoo customer and send all to it</strong> and type the name you want.</li>
   </ul>
-  <div class="note">After the first send, the customer exists in Odoo. Next time, choose it with <strong>Send all to an existing Odoo customer</strong>, or keep using <strong>Match</strong> if the names are the same.</div>
-</div>
 
-<!-- ============ 7. ODOO ============ -->
+  <h3>F. An invoice blocked by an unmapped task type</h3>
+  <ol class="steps">
+    <li>Open the Send window as usual. The warning <em>"No income account is mapped for: Tax Review"</em> appears and <span class="ui">Send</span> is grey.</li>
+    <li><strong>Accounting manager:</strong> click <span class="ui">Open GL Mapping</span>. The missing task type is highlighted; choose its income account and click <span class="ui">Save</span>. Back in the Send window the warning is gone; click <span class="ui">Send</span>.</li>
+    <li><strong>Everyone else:</strong> click <span class="ui">Cancel</span> and ask an accounting manager to map the task type, then send again.</li>
+  </ol>
+</section>
+
+<!-- ============ 8. MAPPING ============ -->
 <section>
-  <h2><span class="num">7</span>What you will see in Odoo</h2>
+  <h2><span class="num">8</span>GL Mapping and Portfolio Mapping</h2>
+  <p><em>For accounting managers and Odoo administrators.</em> Click <strong>your name</strong> at the top right to find <span class="ui">GL Mapping</span> and <span class="ui">Portfolio Mapping</span>. Other users don't see these options. The mappings are saved in Odoo, so they apply to everyone straight away, and each Odoo company has its own.</p>
+  <figure><img src="img/05-user-menu.png" alt="User menu"><figcaption>The menu under your name.</figcaption></figure>
+  <h3>GL Mapping: income account per task type</h3>
+  <div class="two">
+    <figure><img src="img/16-gl-mapping.png" alt="GL Mapping"><figcaption>Each Karbon task type and the income account it posts to.</figcaption></figure>
+    <div>
+      <ol class="steps">
+        <li>Choose the <strong>Odoo company</strong> at the top of the window.</li>
+        <li>For each Karbon <strong>task type</strong>, pick the <strong>income account</strong>. Type in the drop-down to search accounts by code or name. Use the filter box to find a task type; the counter shows how many are mapped.</li>
+        <li>Click <span class="ui">Save</span>.</li>
+      </ol>
+      <div class="note warn">Invoices with a task type left on <strong>Not mapped</strong> cannot be sent to that company. Lines without a task type use the sales journal's default income account.</div>
+    </div>
+  </div>
+  <h3>Portfolio Mapping: analytic account per Portfolio</h3>
+  <div class="two">
+    <figure><img src="img/17-portfolio-mapping.png" alt="Portfolio Mapping"><figcaption>Each Karbon Portfolio and its Odoo analytic account.</figcaption></figure>
+    <div>
+      <ol class="steps">
+        <li>Choose the <strong>Odoo company</strong>.</li>
+        <li>For each Karbon <strong>Portfolio</strong>, pick the <strong>analytic account</strong> (its analytic plan is shown after the name).</li>
+        <li>Click <span class="ui">Save</span>.</li>
+      </ol>
+      <div class="note">A Portfolio left on <strong>Not mapped</strong> does not block sending: those invoices are simply sent without an analytic account.</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 9. ODOO ============ -->
+<section>
+  <h2><span class="num">9</span>What you will see in Odoo</h2>
   <ul>
-    <li><strong>Draft invoices.</strong> KarboSync creates customer invoices as <strong>drafts</strong>. Review them in Odoo (<em>Accounting › Customers › Invoices</em>) and click <strong>Confirm</strong> when they are right. Until then, Odoo shows them as <em>Draft</em> and KarboSync shows <em>Draft #&lt;id&gt;</em>.</li>
-    <li><strong>Reference.</strong> The Odoo invoice's <em>Reference</em> field holds the Karbon number, for example <code>KARBON-KIN-12038</code>. A combined invoice lists every number, for example <code>KARBON-KIN-12041, KARBON-KIN-12040, KARBON-KIN-12039</code>. Search by this reference in Odoo to find an invoice.</li>
+    <li><strong>Draft invoices.</strong> KarboSync creates customer invoices as <strong>drafts</strong>. Review them in Odoo (<em>Accounting › Customers › Invoices</em>) and click <strong>Confirm</strong> when they are right. Until then, KarboSync shows them as <em>Draft #&lt;id&gt;</em>.</li>
+    <li><strong>Reference.</strong> The Odoo invoice's <em>Reference</em> field holds the Karbon number, for example <code>KARBON-KIN-12038</code>. A combined invoice lists every number, for example <code>KARBON-KIN-12042, KARBON-KIN-12041, KARBON-KIN-12040</code>. Search by this reference in Odoo to find an invoice.</li>
     <li><strong>Dates.</strong> The invoice date and due date come from Karbon. A combined invoice uses the <strong>latest</strong> invoice date and the <strong>latest</strong> due date of the Karbon invoices in it.</li>
-    <li><strong>Currency.</strong> The Odoo invoice uses the Karbon invoice's currency (for example USD), even if the company's own currency is different. The currency must be active in Odoo.</li>
-    <li><strong>Lines.</strong> Each Karbon line becomes an Odoo line with the same description and amount. In a combined invoice, each Karbon invoice starts with a section heading such as <em>KIN-12041 · 2026-11-20</em>.</li>
+    <li><strong>Currency.</strong> The Odoo invoice uses the Karbon invoice's currency, even if the company's own currency is different. The currency must be active in Odoo.</li>
+    <li><strong>Lines.</strong> Each Karbon line becomes an Odoo line with the same description and amount. In a combined invoice, each Karbon invoice starts with a section heading such as <em>KIN-12041 · 2026-12-04</em>.</li>
+    <li><strong>Income account.</strong> Each line is posted to the income account mapped to its task type (GL Mapping); lines without a task type use the journal's default account.</li>
+    <li><strong>Analytic account.</strong> When the client's Portfolio is mapped, every line carries that analytic account (100%).</li>
     <li><strong>Hours with many decimals.</strong> Odoo keeps only two decimals for quantities. When a Karbon line has hours such as 8.86874 × $95.00, KarboSync sends it as quantity 1 at the exact line amount and adds the hours and rate to the description, for example <em>"Tax return prep (8.86874 x 95.00)"</em>. This keeps every Odoo total exactly equal to Karbon.</li>
     <li><strong>Journal.</strong> Invoices go to the company's Sales journal.</li>
   </ul>
 
-  <h2 style="margin-top:10mm"><span class="num">8</span>Sending again and avoiding duplicates</h2>
+  <h2 style="margin-top:10mm"><span class="num">10</span>Sending again, duplicates and differences</h2>
   <ul>
     <li>A Karbon invoice that is already in an Odoo invoice (draft or confirmed, in any company) <strong>cannot be sent again</strong>. Its checkbox is greyed out, and KarboSync checks again at the moment of sending.</li>
-    <li>To send an invoice again, for example to correct the customer, <strong>cancel</strong> the Odoo invoice in Odoo, then click <span class="ui">Reload</span> in KarboSync. The Karbon invoice is available again.</li>
+    <li>To send an invoice again, for example to correct the customer or company, <strong>cancel</strong> the Odoo invoice in Odoo, then click <span class="ui">Reload</span> in KarboSync. The Karbon invoice is available again.</li>
     <li>For a combined invoice, cancelling it makes <strong>all</strong> the Karbon invoices in it available again.</li>
-    <li>If a send fails, the invoice stays ticked. Fix the cause (see Troubleshooting) and click <span class="ui">Send</span> again; invoices that were already created are not sent twice.</li>
+    <li>If a send fails, the invoice stays ticked and the error shows in its <em>Odoo invoice</em> column. Fix the cause (see Troubleshooting) and send again; invoices that were already created are not sent twice.</li>
+    <li><strong>Amount differences.</strong> If an invoice is changed in Karbon after it was sent, its row turns amber and the status line counts it. Use <span class="ui">Only amount differences</span> to list them all and the eye icon to compare. To bring Odoo in line, correct the Odoo invoice, or cancel it and send the invoice again.</li>
   </ul>
 </section>
 
-<!-- ============ 9. TROUBLESHOOTING ============ -->
+<!-- ============ 11. TROUBLESHOOTING ============ -->
 <section>
-  <h2><span class="num">9</span>Troubleshooting</h2>
-  <p>Messages appear in red on the sign-in page, in the status line, in the <em>Odoo</em> column of the invoice that failed, or at the bottom of the Send window.</p>
+  <h2><span class="num">11</span>Troubleshooting</h2>
+  <p>Messages appear on the sign-in page, in the red bar at the top, in the status line, in the <em>Odoo invoice</em> column of the invoice that failed, or in the Send window.</p>
   <table>
-    <thead><tr><th style="width:42%">Message</th><th>What to do</th></tr></thead>
+    <thead><tr><th style="width:42%">Message or problem</th><th>What to do</th></tr></thead>
     <tbody>
       <tr><td>Wrong Odoo username or password</td><td>Check both and try again. Use the same details as for Odoo itself. With two-factor authentication, use an Odoo API key as the password.</td></tr>
       <tr><td>Too many failed sign-ins. Try again in 5 minute(s).</td><td>Wait 5 minutes, then sign in with the correct password.</td></tr>
-      <tr><td>Your Odoo user is not allowed to create customer invoices</td><td>Shown as a red bar at the top of the page; sending is turned off. Ask your Odoo administrator for invoicing rights, then sign out and sign in again.</td></tr>
+      <tr><td>Your Odoo user is not allowed to create customer invoices</td><td>Shown as a red bar at the top; sending is turned off. Ask your Odoo administrator for invoicing rights, then sign out and sign in again.</td></tr>
       <tr><td>Your session has ended, please sign in again</td><td>You were signed in for more than 8 hours, or signed out. Sign in again.</td></tr>
-      <tr><td>A company is missing from the Odoo company list</td><td>Ask your Odoo administrator to add the company to your user's <em>Allowed Companies</em>, then sign in again.</td></tr>
+      <tr><td>A company is missing from <em>Post to Odoo company</em></td><td>Ask your Odoo administrator to add the company to your user's <em>Allowed Companies</em>.</td></tr>
+      <tr><td>No income account is mapped for: …</td><td>A task type on the invoice has no income account in this company. An accounting manager maps it in <span class="ui">GL Mapping</span> (section 8).</td></tr>
+      <tr><td>GL Mapping / Portfolio Mapping is not in my menu</td><td>Only accounting managers and Odoo administrators see them. Ask one of them to make the change.</td></tr>
+      <tr><td>Analytic account shows <em>Not mapped (sent without one)</em></td><td>The client's Portfolio has no analytic account in this company. You can still send; an accounting manager can map it in <span class="ui">Portfolio Mapping</span>.</td></tr>
+      <tr><td>Company or Portfolio column is empty</td><td>The field is empty on the client in Karbon. Fill it in Karbon, then click <span class="ui">Reload</span>.</td></tr>
       <tr><td>Currency XXX is not active in Odoo…</td><td>Ask your Odoo administrator to activate the currency (<em>Accounting › Configuration › Currencies</em>), then send the invoice again.</td></tr>
       <tr><td>Invoices in different currencies cannot be combined</td><td>Combine only invoices in the same currency, or send them as separate invoices.</td></tr>
       <tr><td>These are for different Karbon clients: pick an existing or new Odoo customer to combine them</td><td>To combine invoices for different clients, choose <strong>Send all to an existing Odoo customer</strong> or <strong>Create a new Odoo customer</strong>.</td></tr>
       <tr><td>Already in Odoo, unselect them to combine the rest: …</td><td>One of the selected invoices was sent to Odoo in the meantime. Untick the invoices named in the message, or click <span class="ui">Reload</span>.</td></tr>
       <tr><td>Invoice KIN-… is … in Karbon, only approved invoices are sent</td><td>The invoice is no longer approved in Karbon. Approve it in Karbon and click <span class="ui">Reload</span>.</td></tr>
-      <tr><td>Pick an Odoo customer / Enter the new customer name</td><td>Choose a customer from the list, or type a name, before clicking Send.</td></tr>
+      <tr><td>Choose the Odoo company to post to / Pick an Odoo customer / Enter the new customer name</td><td>Complete that choice in the Send window, then click Send.</td></tr>
       <tr><td>Odoo is unreachable…</td><td>KarboSync cannot reach Odoo. The Karbon list still shows, but nothing can be sent. Try again later and tell your administrator if it continues.</td></tr>
-      <tr><td>An approved invoice is not in the list</td><td>Click <span class="ui">Load more</span> until it appears. If it was approved a moment ago, click <span class="ui">Reload</span>. Check that <span class="ui">Hide invoices already in Odoo</span> is not hiding it.</td></tr>
+      <tr><td>An approved invoice is not in the list</td><td>Use <span class="ui">Load all</span> or <span class="ui">Load more</span>. If it was approved a moment ago, click <span class="ui">Reload</span>. Check that <span class="ui">Hide invoices already in Odoo</span> or another filter is not hiding it.</td></tr>
     </tbody>
   </table>
 </section>
 
-<!-- ============ 10. QUICK REFERENCE ============ -->
+<!-- ============ 12. QUICK REFERENCE ============ -->
 <section>
-  <h2><span class="num">10</span>Quick reference</h2>
-  <p>Select the invoices, click <span class="ui">Send … to …</span>, then make these choices in the window:</p>
+  <h2><span class="num">12</span>Quick reference</h2>
+  <p>Select the invoices, click <span class="ui">Send … to Odoo</span>, check <strong>Post to Odoo company</strong>, then make these choices:</p>
   <table>
     <thead><tr><th style="width:38%">I want to…</th><th style="width:34%">Odoo customer</th><th>Odoo invoices</th></tr></thead>
     <tbody>
@@ -372,8 +461,10 @@
     <li>Only <strong>approved</strong> Karbon invoices are listed and sent.</li>
     <li>Invoices arrive in Odoo as <strong>drafts</strong>: confirm them in Odoo.</li>
     <li>A Karbon invoice can be in Odoo <strong>only once</strong>. Cancel it in Odoo to send it again.</li>
+    <li>Every task type on an invoice needs an <strong>income account</strong> in GL Mapping before it can be sent.</li>
     <li>Combining needs <strong>one currency</strong> and <strong>one customer</strong>, and at most 50 invoices.</li>
-    <li>Always check the <strong>Odoo company</strong> before sending.</li>
+    <li>Always check <strong>Post to Odoo company</strong> before sending.</li>
+    <li>Filters and Export only cover the <strong>loaded</strong> invoices: use <span class="ui">Load all</span> to include everything.</li>
     <li>Sign out on shared computers; sessions last 8 hours.</li>
   </ul>
   <div class="note" style="margin-top:8mm"><strong>Need help?</strong> Contact your KarboSync administrator at Teakwood Global Services, and include the invoice number and the exact message you saw.</div>

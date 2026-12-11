@@ -12,7 +12,7 @@
     "server": "node src/server.js"
   },
   "engines": {
-    "node": "24.x"
+    "node": "26.x"
   },
   "license": "MIT",
   "dependencies": {
